@@ -684,7 +684,7 @@ zcal_fix_datum() {
       return 0
     fi
     endstop="$(cfg_get "$PROFILE_DIR/printer.cfg" stepper_z position_endstop)"
-    new="$("$PYTHON_BIN" -c 'print("%.4f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+    new="$("$PYTHON_BIN" -c 'import sys; print("%.4f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
       "${endstop:-0}" "$r0")"
     warn "Z0 итерация $iteration: PROBE=$r0, position_endstop $endstop -> $new"
     zcal_patch "$PROFILE_DIR/printer.cfg" stepper_z \
@@ -800,7 +800,7 @@ zcal_measure_plateau() {
   api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=$((ZCAL_EXTRUDER - 2))" >/dev/null
   for i in $(seq 1 60); do
     t="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
-    tmax="$("$PYTHON_BIN" -c 'print(max(float(sys.argv[1]), float(sys.argv[2])))' "$t" "$tmax")"
+    tmax="$("$PYTHON_BIN" -c 'import sys; print(max(float(sys.argv[1]), float(sys.argv[2])))' "$t" "$tmax")"
     sleep 10
   done
   ZCAL_PLATEAU="$tmax"
@@ -812,7 +812,7 @@ zcal_eddy_drift() {
   zcal_thermal_setup
   zcal_measure_plateau
   tmax="$ZCAL_PLATEAU"
-  target="$("$PYTHON_BIN" -c 'print("%.2f" % (float(sys.argv[1]) - 3.0))' "$tmax")"
+  target="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - 3.0))' "$tmax")"
   # The calibration steps upward from the current probe temperature; cool the
   # hotend until at least four 3 C steps fit below TARGET.
   api --timeout 15 gcode "M104 S0" >/dev/null
@@ -911,7 +911,7 @@ zcal_portal() {
   eval "$fit"
   span="$span_mm"
   zcal_note "portal_fit n=$n t=${t_min}..${t_max} span_mm=$span slope=$slope r2=$r2"
-  delta_t="$("$PYTHON_BIN" -c 'print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+  delta_t="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
     "$t_max" "$t_min")"
   # A tiny span makes the coefficient meaningless: warn and leave the neutral 0.
   if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if (float(sys.argv[1]) - float(sys.argv[2])) >= 15.0 else 1)' \
@@ -919,7 +919,7 @@ zcal_portal() {
     warn "размах портала $delta_t C < 15 C: temp_coeff не записан (нейтральный 0)"
     return 0
   fi
-  coeff="$("$PYTHON_BIN" -c 'print("%.5f" % float(sys.argv[1]))' "$temp_coeff")"
+  coeff="$("$PYTHON_BIN" -c 'import sys; print("%.5f" % float(sys.argv[1]))' "$temp_coeff")"
   thermal patch --file "$PROFILE_DIR/local/thermal.cfg" --section z_thermal_adjust \
     --set "temp_coeff=$coeff" \
     --set max_z_adjustment=1.5 --set z_adjust_off_above=40 \
@@ -1004,7 +1004,7 @@ EOF
   done
   r1="$(probe_z)"
   zcal_note "sign_check t0=$t0 r0=$r0 t1=$t1 r1=$r1"
-  delta_t="$("$PYTHON_BIN" -c 'print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+  delta_t="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
     "$t1" "$t0")"
   if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) >= float(sys.argv[3]) else 1)' \
       "$t1" "$t0" "$ZCAL_VERIFY_DELTA"; then
@@ -1016,7 +1016,7 @@ EOF
     # confirmation to the next run (the gantry is already at the plateau).
     local coeff inverted
     coeff="$(cfg_get "$PROFILE_DIR/local/thermal.cfg" z_thermal_adjust temp_coeff)"
-    inverted="$("$PYTHON_BIN" -c 'print("%.5f" % (-float(sys.argv[1])))' "$coeff")"
+    inverted="$("$PYTHON_BIN" -c 'import sys; print("%.5f" % (-float(sys.argv[1])))' "$coeff")"
     warn "PROBE ушёл с $r0 до $r1 мм за +$delta_t C: инвертирую temp_coeff $coeff -> $inverted"
     zcal_patch "$PROFILE_DIR/local/thermal.cfg" z_thermal_adjust \
       "# z-cal sign flip $(date -u +%Y-%m-%d): PROBE $r0 -> $r1 at +$delta_t C, temp_coeff inverted by bringup.sh" \
