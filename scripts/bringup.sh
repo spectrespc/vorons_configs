@@ -571,7 +571,7 @@ print("spread=%.4f" % (max(values) - min(values)))
 }
 
 zcal_anchor_step() {
-  thermal anchor-step --url "$URL" --target-z "$ZCAL_ANCHOR_Z" --accept-timeout 1800
+  thermal anchor-step --url "$URL" --target-z "$ZCAL_ANCHOR_Z"
 }
 
 zcal_anchor_once() {
@@ -589,23 +589,59 @@ zcal_anchor_once() {
 }
 
 zcal_anchor_until_done() {
-  local deadline=$((SECONDS + ${1:-7200})) rc active
+  local deadline=$((SECONDS + ${1:-7200})) rc active errors=0
   while (( SECONDS < deadline )); do
     rc=0
     zcal_anchor_step || rc=$?
     if (( rc == 0 )); then
-      sleep 2
+      # ACCEPT runs the sample synchronously inside Klipper and the HTTP
+      # request is dropped; wait until the helper is gone before asking again.
+      local settle=$((SECONDS + 900))
+      while (( SECONDS < settle )); do
+        active="$(api query manual_probe | jget manual_probe.is_active)"
+        [[ "$active" == "false" ]] && break
+        sleep 3
+      done
+      continue
+    fi
+    if (( rc == 2 )); then
+      errors=$((errors + 1))
+      if (( errors >= 5 )); then
+        die "anchor-step: Moonraker недоступен 5 раз подряд"
+      fi
+      warn "anchor-step: транспортная ошибка, повтор"
+      sleep 5
       continue
     fi
     if (( rc != 3 )); then
       die "anchor-step: ручной шаг отклонён (код $rc)"
     fi
+    errors=0
     active="$(api query "$ZCAL_TEMP_SECTION" \
       | jget "$ZCAL_TEMP_SECTION.in_calibration")"
     [[ "$active" == "false" ]] && return 0
     sleep 2
   done
   die "TEMPERATURE_PROBE_CALIBRATE не завершился за ${1:-7200} с"
+}
+
+zcal_recover_probe() {
+  # A killed run can leave a manual probe or a drift calibration registered;
+  # both block the next TEMPERATURE_PROBE_CALIBRATE with "Already ...".
+  local active
+  active="$(api query manual_probe | jget manual_probe.is_active)"
+  if [[ "$active" == "true" ]]; then
+    warn "найден незакрытый manual probe: ABORT"
+    api --timeout 30 gcode "ABORT" >/dev/null 2>&1 || true
+    sleep 2
+  fi
+  active="$(api query "$ZCAL_TEMP_SECTION" \
+    | jget "$ZCAL_TEMP_SECTION.in_calibration")"
+  if [[ "$active" == "true" ]]; then
+    warn "найдена незавершённая калибровка дрейфа: ABORT"
+    api --timeout 30 gcode "ABORT" >/dev/null 2>&1 || true
+    sleep 2
+  fi
 }
 
 zcal_deploy_restart() {
@@ -969,6 +1005,7 @@ EOF
   api --timeout 15 gcode "M140 S0" >/dev/null
   api --timeout 15 gcode "M107" >/dev/null
   api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  zcal_recover_probe
   zcal_gate_repeatability
   zcal_cold_zero
   zcal_eddy_table

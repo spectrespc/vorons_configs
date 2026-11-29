@@ -363,7 +363,7 @@ def fit_linear(samples: list[list[float]]) -> dict:
 
 
 def anchor_step(api: Moonraker, target_z: float,
-                accept_timeout: float = 900.0) -> int:
+                accept_timeout: float = 15.0) -> int:
     """One TESTZ+ACCEPT step of an active manual probe; 3 means wait.
 
     ``ACCEPT`` runs the whole follow-up synchronously: for the eddy table the
@@ -384,7 +384,19 @@ def anchor_step(api: Moonraker, target_z: float,
     cursor = api.cursor()
     if abs(delta) > 5e-4:
         api.gcode("TESTZ Z=%.4f" % delta, timeout=60.0)
-    api.gcode("ACCEPT", timeout=accept_timeout)
+    try:
+        api.gcode("ACCEPT", timeout=accept_timeout)
+    except MoonrakerError as exc:
+        # ACCEPT runs the whole follow-up synchronously (the eddy table take
+        # several minutes, one drift sample about a minute).  Moonraker drops
+        # a request that is held open that long, but Klipper has already
+        # queued the command: the caller waits for the gcode-store marker.
+        text = str(exc)
+        if not any(token in text for token in
+                   ("timed out", "503", "Disconnected")):
+            raise
+        print("accepted=1 (queue, marker wait follows)")
+        return 0
     entries, _ = api.store_since(cursor)
     for item in entries:
         message = str(item.get("message", ""))
@@ -424,8 +436,8 @@ def build_parser() -> argparse.ArgumentParser:
     anchor = sub.add_parser("anchor-step", help="TESTZ+ACCEPT один шаг")
     anchor.add_argument("--target-z", type=float, required=True,
                         help="абсолютная Z якоря, мм")
-    anchor.add_argument("--accept-timeout", type=float, default=900.0,
-                        help="бюджет ACCEPT: захват таблицы/пробы, с")
+    anchor.add_argument("--accept-timeout", type=float, default=15.0,
+                        help="ожидание HTTP ACCEPT; после таймаута ждём маркер")
     anchor.add_argument("--url", default=argparse.SUPPRESS)
     anchor.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
 
