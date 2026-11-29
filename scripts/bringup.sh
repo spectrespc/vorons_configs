@@ -516,9 +516,23 @@ ZCAL_TEMP_SECTION="temperature_probe $ZCAL_EDDY"
 ZCAL_ANCHOR_Z="${ZCAL_ANCHOR_Z:-0.01}"
 ZCAL_BED="${ZCAL_BED:-125}"
 ZCAL_EXTRUDER="${ZCAL_EXTRUDER:-240}"
+# Height at which the extruder heats the eddy coil during the drift
+# calibration.  Empty means "reuse extruder_heating_z from local/eddy.cfg",
+# falling back to 50: a machine that already carries a measured value must not
+# be rewritten with a hard-coded default on the next run.  50 C was the
+# original value and left the probe at ~64 C on this family of printers, while
+# the probe sits at 74-78 C when printing with the bed at 125 C; v24-350
+# therefore stores 10.
+ZCAL_HEATING_Z="${ZCAL_HEATING_Z:-}"
+# Hard ceiling for the drift-calibration target.  The probe saturates around
+# 74-78 C next to a 125 C bed and max_validation_temp is 80, so a T_max above
+# 80 C (a hotter chamber) must not push TARGET past the usable range.
+ZCAL_TARGET_CAP="${ZCAL_TARGET_CAP:-78}"
 ZCAL_SAMPLE_STEP="${ZCAL_SAMPLE_STEP:-1.5}"
 ZCAL_SAMPLE_COUNT="${ZCAL_SAMPLE_COUNT:-12}"
-ZCAL_SAMPLE_TIMEOUT="${ZCAL_SAMPLE_TIMEOUT:-900}"
+# The portal asymptote is reached slowly (0.15 C/min early, then slower), so a
+# single 1.5 C step can take well over 15 minutes on a cold machine.
+ZCAL_SAMPLE_TIMEOUT="${ZCAL_SAMPLE_TIMEOUT:-2400}"
 ZCAL_VERIFY_DELTA="${ZCAL_VERIFY_DELTA:-8}"
 ZCAL_REPORT="${ZCAL_REPORT:-$STATE_DIR/$PROFILE.z-cal.log}"
 ZCAL_ACTIVE=0
@@ -815,14 +829,14 @@ zcal_thermal_setup() {
     "# z-cal $(date -u +%Y-%m-%d): drift-calibration conditions (bed ${ZCAL_BED} C, fan on)" \
     "calibration_bed_temp=$ZCAL_BED" \
     "calibration_extruder_temp=$ZCAL_EXTRUDER" \
-    "extruder_heating_z=50" \
+    "extruder_heating_z=$ZCAL_HEATING_Z" \
     "max_validation_temp=80"
   zcal_clear_autosave "$ZCAL_TEMP_SECTION" calibration_bed_temp \
     calibration_extruder_temp extruder_heating_z max_validation_temp
   zcal_deploy_restart
   local value
   for value in calibration_bed_temp="$ZCAL_BED" calibration_extruder_temp="$ZCAL_EXTRUDER" \
-      extruder_heating_z=50 max_validation_temp=80; do
+      extruder_heating_z="$ZCAL_HEATING_Z" max_validation_temp=80; do
     ok "eddy.cfg $value"
   done
 }
@@ -833,7 +847,7 @@ zcal_measure_plateau() {
   local t tmax=-999 i
   step "z-cal 3b: разведка плато датчика (стол ${ZCAL_BED} C, fan on, 10 мин)"
   api --timeout 900 gcode "G28" >/dev/null
-  api --timeout 120 gcode "G1 Z50 F600" >/dev/null
+  api --timeout 120 gcode "G1 Z$ZCAL_HEATING_Z F600" >/dev/null
   api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=1.0" >/dev/null
   api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
   api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
@@ -853,16 +867,18 @@ zcal_eddy_drift() {
   zcal_thermal_setup
   zcal_measure_plateau
   tmax="$ZCAL_PLATEAU"
-  target="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - 3.0))' "$tmax")"
+  target="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % min(float(sys.argv[1]) - 3.0, float(sys.argv[2])))' \
+    "$tmax" "$ZCAL_TARGET_CAP")"
   # The probe cannot drop below the plateau with the bed still at 125 C: the
   # hot bed keeps it near T_max.  Cool BOTH heaters first (the bed to
   # ZCAL_COOL_BED); the calibration then heats the extruder and switches the
   # bed to calibration_bed_temp after the first sample, which gives the curve
   # its upward span.  STEP shrinks when the remaining span is short, and
-  # Klipper needs at least three samples.
+  # Klipper needs at least three samples.  The probe follows the bed with a
+  # long time constant, so the cool-down budget is 40 minutes.
   api --timeout 15 gcode "M104 S0" >/dev/null
   api --timeout 15 gcode "M140 S${ZCAL_COOL_BED:-60}" >/dev/null
-  deadline=$((SECONDS + 1800))
+  deadline=$((SECONDS + 2400))
   while (( SECONDS < deadline )); do
     current="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
     if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) - 15.0 else 1)' \
@@ -909,21 +925,60 @@ print(3 if gap >= 10.5 else 2 if gap >= 6.5 else 1)' "$gap")"
 
 ZCAL_SAMPLES_FILE=""
 
+zcal_probe_temp() {
+  api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature"
+}
+
+zcal_wait_probe_stable() {
+  # The eddy coil needs 10-20 minutes next to a 125 C bed before it settles.
+  # Sampling before that puts uncompensated drift into the portal curve, which
+  # dominates the 0.001 mm/C signal.  A 5 minute window is the slowest drift
+  # that still counts as stable (0.06 C/min).
+  local budget=${1:-1800} before after deadline
+  deadline=$((SECONDS + budget))
+  before="$(zcal_probe_temp)"
+  while (( SECONDS < deadline )); do
+    sleep 300
+    after="$(zcal_probe_temp)"
+    if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1]) - float(sys.argv[2])) <= 0.3 else 1)' \
+        "$after" "$before"; then
+      zcal_note "probe_stable=$after"
+      return 0
+    fi
+    before="$after"
+  done
+  warn "датчик eddy не стабилизировался за ${budget} с (${after:-?} C)"
+  return 1
+}
+
 zcal_portal_samples() {
-  local samples="[" count=0 last_t="" t r deadline
-  step "z-cal 4a: нагрев портала (fan off, стол ${ZCAL_BED} C) и пробы"
+  local samples="[" count=0 last_t="" t r tp deadline
+  step "z-cal 4a: стол ${ZCAL_BED} C с fan on, стабилизация eddy, затем портал (fan off) и пробы"
   api --timeout 15 gcode "M104 S0" >/dev/null
-  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  # Heat the bed with the exhaust fan ON: the frame then stays near room
+  # temperature while the coil reaches its real operating temperature, so the
+  # series starts from the cold asymptote of the portal and can cover the
+  # >= 15 C span.  With the fan off from a cold start the coil climbs 8 C
+  # during the first samples and that uncompensated drift contaminates them.
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=1.0" >/dev/null
   api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
   api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
   api --timeout 900 gcode "G28" >/dev/null
   api --timeout 120 gcode "G1 Z5 F600" >/dev/null
+  zcal_wait_probe_stable 2400 || true
+  # Fan off: the portal now warms towards its asymptote.  The coil plateaus a
+  # few degrees higher without the fan, so wait once more before the first
+  # sample and only then capture the reference temperature.
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  zcal_wait_probe_stable 1800 || true
   api --timeout 900 gcode "G28 Z" >/dev/null
   t="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
   last_t="$t"
+  tp="$(zcal_probe_temp)"
   r="$(probe_z)"
-  samples+="[${t},${r}]"
+  samples+="[${t},${r},${tp}]"
   count=1
+  zcal_note "portal_sample_1 t=$t reading=$r probe=$tp"
   while (( count < ZCAL_SAMPLE_COUNT )); do
     deadline=$((SECONDS + ZCAL_SAMPLE_TIMEOUT))
     while (( SECONDS < deadline )); do
@@ -938,11 +993,12 @@ zcal_portal_samples() {
       warn "портал не нагрелся на ${ZCAL_SAMPLE_STEP} C за ${ZCAL_SAMPLE_TIMEOUT} с; серия остановлена"
       break
     fi
+    tp="$(zcal_probe_temp)"
     r="$(probe_z)"
-    samples+=",[${t},${r}]"
+    samples+=",[${t},${r},${tp}]"
     last_t="$t"
     count=$((count + 1))
-    zcal_note "portal_sample_$count t=$t reading=$r"
+    zcal_note "portal_sample_$count t=$t reading=$r probe=$tp"
   done
   samples+="]"
   ZCAL_SAMPLES_FILE="$TMP_DIR/portal-samples.json"
@@ -951,7 +1007,7 @@ zcal_portal_samples() {
 }
 
 zcal_portal() {
-  local fit coeff span delta_t
+  local fit coeff delta_t probe_span n r2 temp_coeff
   zcal_portal_samples
   if [[ ! -s "$ZCAL_SAMPLES_FILE" ]] \
       || ! "$PYTHON_BIN" -c 'import json,sys; sys.exit(0 if len(json.load(open(sys.argv[1]))) >= 2 else 1)' \
@@ -961,21 +1017,45 @@ zcal_portal() {
   fi
   fit="$(thermal coeff --samples "$ZCAL_SAMPLES_FILE")"
   eval "$fit"
-  span="$span_mm"
-  zcal_note "portal_fit n=$n t=${t_min}..${t_max} span_mm=$span slope=$slope r2=$r2"
   delta_t="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
     "$t_max" "$t_min")"
-  # A tiny span makes the coefficient meaningless: warn and leave the neutral 0.
-  if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if (float(sys.argv[1]) - float(sys.argv[2])) >= 15.0 else 1)' \
-      "$t_max" "$t_min"; then
-    warn "размах портала $delta_t C < 15 C: temp_coeff не записан (нейтральный 0)"
+  # Third field of every sample is the eddy coil temperature: the drift
+  # compensation only holds while the coil stays in the calibrated range.
+  probe_span="$("$PYTHON_BIN" -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+temps = [float(point[2]) for point in data if len(point) > 2]
+print("%.2f" % (max(temps) - min(temps)) if temps else "0")
+' "$ZCAL_SAMPLES_FILE")"
+  zcal_note "portal_fit n=$n t=${t_min}..${t_max} span_mm=$span_mm slope=$slope r2=$r2 probe_span=$probe_span"
+  # A coefficient from a short or curved series is worse than no coefficient:
+  # every gate below must pass, otherwise the neutral 0 stays in place.
+  if ! "$PYTHON_BIN" -c '
+import sys
+n, span, r2, coeff, probe_span = (float(value) for value in sys.argv[1:6])
+reasons = []
+if n < 8:
+    reasons.append("n=%d < 8" % n)
+if span < 15.0:
+    reasons.append("span=%.2f C < 15" % span)
+if r2 < 0.9:
+    reasons.append("r2=%.3f < 0.9" % r2)
+if not 0.0002 <= abs(coeff) <= 0.003:
+    reasons.append("|temp_coeff|=%.5f outside 0.0002..0.003" % abs(coeff))
+if probe_span > 2.0:
+    reasons.append("probe spread=%.2f C > 2" % probe_span)
+if reasons:
+    print("; ".join(reasons))
+    sys.exit(1)
+' "$n" "$delta_t" "$r2" "$temp_coeff" "$probe_span" > "$TMP_DIR/portal-gate.txt"; then
+    warn "фит портала не прошёл шлюз ($(cat "$TMP_DIR/portal-gate.txt")): temp_coeff не записан (нейтральный 0)"
     return 0
   fi
   coeff="$("$PYTHON_BIN" -c 'import sys; print("%.5f" % float(sys.argv[1]))' "$temp_coeff")"
   thermal patch --file "$PROFILE_DIR/local/thermal.cfg" --section z_thermal_adjust \
     --set "temp_coeff=$coeff" \
     --set max_z_adjustment=1.5 --set z_adjust_off_above=40 \
-    --comment "# fitted {date} by bringup.sh z-cal: n=$n T=${t_min}..${t_max} C, slope=$slope mm/C, r2=$r2, span=$span mm" \
+    --comment "# fitted {date} by bringup.sh z-cal: n=$n T=${t_min}..${t_max} C, slope=$slope mm/C, r2=$r2, span=$span_mm mm, probe ${probe_span} C" \
     | sed -n 's/^changed=/  changed=/p'
   zcal_deploy_restart
   ZCAL_COEFF_WRITTEN=1
@@ -983,8 +1063,66 @@ zcal_portal() {
   ok "z_thermal_adjust: temp_coeff=$coeff (slope=$slope, r2=$r2, span=$delta_t C)"
 }
 
+zcal_wait_portal_delta() {
+  # $1 warm|cool, $2 reference temperature, $3 delta, $4 budget.  Prints the
+  # direction when the delta was reached and nothing on timeout, so the caller
+  # can fall back and still record what happened.
+  local direction=$1 ref=$2 delta=$3
+  local deadline=$((SECONDS + ${4:-2700})) t
+  while (( SECONDS < deadline )); do
+    t="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
+    if [[ "$direction" == "warm" ]]; then
+      if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) >= float(sys.argv[3]) else 1)' \
+          "$t" "$ref" "$delta"; then
+        printf '%s\n' "$direction"
+        return 0
+      fi
+    elif "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[2]) - float(sys.argv[1]) >= float(sys.argv[3]) else 1)' \
+        "$t" "$ref" "$delta"; then
+      printf '%s\n' "$direction"
+      return 0
+    fi
+    sleep 15
+  done
+  return 0
+}
+
+zcal_sign_setup() {
+  # Bed at printing temperature, fan off, toolhead homed.  The following G28 Z
+  # lets [z_thermal_adjust] capture the current sensor value as its reference.
+  # Called again after the inversion restart, which switches heaters off.
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
+  api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
+  api --timeout 900 gcode "G28" >/dev/null
+  api --timeout 900 gcode "G28 Z" >/dev/null
+}
+
+ZCAL_SIGN_DIRECTION=""
+ZCAL_SIGN_TEMP=""
+
+zcal_sign_move() {
+  # Move the frame at least ZCAL_VERIFY_DELTA away from $1: warm-up first, then
+  # the cooling fallback for a gantry that already sits at its asymptote.
+  local t0=$1
+  ZCAL_SIGN_DIRECTION="$(zcal_wait_portal_delta warm "$t0" "$ZCAL_VERIFY_DELTA" 2700)"
+  if [[ -z "$ZCAL_SIGN_DIRECTION" ]]; then
+    warn "портал не дал +$ZCAL_VERIFY_DELTA C: охлаждаю вентилятором"
+    api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=1.0" >/dev/null
+    ZCAL_SIGN_DIRECTION="$(zcal_wait_portal_delta cool "$t0" "$ZCAL_VERIFY_DELTA" 5400)"
+  fi
+  ZCAL_SIGN_TEMP="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
+}
+
 stage_z_cal() {
   step "S7 z-cal: холодный Z0, таблица eddy, тепловые компенсации"
+  # ZCAL_HEATING_Z may come from the environment; otherwise reuse the value the
+  # machine already carries, so a re-run never reverts a measured height.
+  if [[ -z "$ZCAL_HEATING_Z" ]]; then
+    ZCAL_HEATING_Z="$(cfg_get "$PROFILE_DIR/local/eddy.cfg" "$ZCAL_TEMP_SECTION" \
+      extruder_heating_z 2>/dev/null || true)"
+    ZCAL_HEATING_Z="${ZCAL_HEATING_Z:-50}"
+  fi
   if (( DRY_RUN )); then
     cat <<EOF
 plan: SET_IDLE_TIMEOUT 7200; оператор подтверждает: филамент выгружен, стол холодный, сопло чистое
@@ -993,11 +1131,11 @@ plan: G28 -> G28 Z -> PROBE; position_endstop -= r0 до |r0| <= 0.05 (<=3 ит�
 plan: затем QUAD_GANTRY_LEVEL (fine pass в окне ±0.5) -> G28 Z -> PROBE
 plan: PROBE_EDDY_CURRENT_CALIBRATE CHIP=$ZCAL_EDDY MANUAL_METHOD=manual; anchor-step -> ACCEPT на Z=$ZCAL_ANCHOR_Z
 plan: harvest calibrate + calibration_temp -> printers/$PROFILE/local/eddy.cfg, autosave-clear, deploy, G28 + PROBE
-plan: calibration_bed_temp=$ZCAL_BED, calibration_extruder_temp=$ZCAL_EXTRUDER, heating_z=50, max_validation_temp=80
-plan: plateau 10 мин (fan on), TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3, anchor loop
+plan: calibration_bed_temp=$ZCAL_BED, calibration_extruder_temp=$ZCAL_EXTRUDER, heating_z=$ZCAL_HEATING_Z, max_validation_temp=80
+plan: plateau 10 мин (fan on), TEMPERATURE_PROBE_CALIBRATE TARGET=min(T_max-3,$ZCAL_TARGET_CAP) STEP=3/2/1, anchor loop
 plan: harvest drift_calibration + min_temp -> local/eddy.cfg, autosave-clear, deploy, hot PROBE <= 0.15 мм
-plan: fan off, стол $ZCAL_BED: $ZCAL_SAMPLE_COUNT проб (шаг $ZCAL_SAMPLE_STEP C, до 15 C размаха) -> coeff -> local/thermal.cfg -> deploy
-plan: проверка знака: +$ZCAL_VERIFY_DELTA C портала, PROBE в +/-0.10 мм; иначе инверсия и повтор
+plan: fan on до плато eddy, fan off, ждать стабилизации датчика, стол $ZCAL_BED: $ZCAL_SAMPLE_COUNT проб (шаг $ZCAL_SAMPLE_STEP C) -> coeff -> Local status, гейты n>=8, размах>=15 C, r2>=0.9, |coeff|<=0.003, разброс датчика<=2 C
+plan: проверка знака: +$ZCAL_VERIFY_DELTA C портала, PROBE в +/-0.10 мм; на асимптоте — охлаждение fan 1.0; одна инверсия и повтор, иначе temp_coeff=0
 EOF
     return 0
   fi
@@ -1043,49 +1181,62 @@ EOF
     ok "z-cal завершён без коэффициента портала; отчёт: $ZCAL_REPORT"
     return 0
   fi
-  step "z-cal 4b: проверка знака (портал +$ZCAL_VERIFY_DELTA C)"
-  # The restart above switched the heaters off; warm the bed again so the
-  # gantry keeps rising after the reference is captured.
-  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
-  api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
-  api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
-  api --timeout 900 gcode "G28" >/dev/null
-  api --timeout 900 gcode "G28 Z" >/dev/null
-  local t0 r0 t1 r1 delta_t
+  step "z-cal 4b: проверка знака (портал +$ZCAL_VERIFY_DELTA C, иначе охлаждение)"
+  local t0 r0 t1 r1 delta_t direction
+  zcal_sign_setup
   t0="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
   r0="$(probe_z)"
-  local deadline=$((SECONDS + 1800))
-  while (( SECONDS < deadline )); do
-    t1="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
-    if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) >= float(sys.argv[3]) else 1)' \
-        "$t1" "$t0" "$ZCAL_VERIFY_DELTA"; then
-      break
-    fi
-    sleep 15
-  done
+  # After a long calibration the gantry already sits at its asymptote, so the
+  # +8 C warm-up may never happen.  The fallback cools the frame with the
+  # exhaust fan while the bed stays at printing temperature: the module must
+  # compensate both directions.
+  zcal_sign_move "$t0"
+  t1="$ZCAL_SIGN_TEMP"
+  direction="$ZCAL_SIGN_DIRECTION"
   r1="$(probe_z)"
-  zcal_note "sign_check t0=$t0 r0=$r0 t1=$t1 r1=$r1"
-  delta_t="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+  delta_t="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % abs(float(sys.argv[1]) - float(sys.argv[2])))' \
     "$t1" "$t0")"
-  if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) >= float(sys.argv[3]) else 1)' \
-      "$t1" "$t0" "$ZCAL_VERIFY_DELTA"; then
-    warn "портал нагрелся на $delta_t C < $ZCAL_VERIFY_DELTA C: проверку знака повторить вручную"
+  zcal_note "sign_check direction=${direction:-none} t0=$t0 r0=$r0 t1=$t1 r1=$r1"
+  if [[ -z "$direction" ]]; then
+    warn "портал не сдвинулся на $ZCAL_VERIFY_DELTA C (${delta_t} C): проверку знака повторить вручную"
   elif ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1]) - float(sys.argv[2])) <= 0.10 else 1)' \
       "$r1" "$r0"; then
-    # Compensation is supposed to keep the probe flat; a drift that doubles
-    # means the sign.  Invert in the repository and redeploy, then leave the
-    # confirmation to the next run (the gantry is already at the plateau).
+    # Compensation is supposed to keep the probe flat; a drift of the full
+    # signal means the sign.  Invert once, restart and repeat the whole check.
     local coeff inverted
     coeff="$(cfg_get "$PROFILE_DIR/local/thermal.cfg" z_thermal_adjust temp_coeff)"
     inverted="$("$PYTHON_BIN" -c 'import sys; print("%.5f" % (-float(sys.argv[1])))' "$coeff")"
-    warn "PROBE ушёл с $r0 до $r1 мм за +$delta_t C: инвертирую temp_coeff $coeff -> $inverted"
+    warn "PROBE ушёл с $r0 до $r1 мм за $delta_t C ($direction): инвертирую temp_coeff $coeff -> $inverted"
     zcal_patch "$PROFILE_DIR/local/thermal.cfg" z_thermal_adjust \
-      "# z-cal sign flip $(date -u +%Y-%m-%d): PROBE $r0 -> $r1 at +$delta_t C, temp_coeff inverted by bringup.sh" \
+      "# z-cal sign flip $(date -u +%Y-%m-%d): PROBE $r0 -> $r1 at $delta_t C ($direction), temp_coeff inverted by bringup.sh" \
       "temp_coeff=$inverted"
     zcal_deploy_restart
+    ZCAL_COEFF_WRITTEN=0
     zcal_note "sign_check FAILED r0=$r0 r1=$r1; coeff inverted to $inverted"
+    zcal_sign_setup
+    t0="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
+    r0="$(probe_z)"
+    zcal_sign_move "$t0"
+    t1="$ZCAL_SIGN_TEMP"
+    direction="$ZCAL_SIGN_DIRECTION"
+    r1="$(probe_z)"
+    zcal_note "sign_check retry direction=${direction:-none} t0=$t0 r0=$r0 t1=$t1 r1=$r1"
+    if [[ -n "$direction" ]] \
+        && "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1]) - float(sys.argv[2])) <= 0.10 else 1)' \
+          "$r1" "$r0"; then
+      ZCAL_COEFF_WRITTEN=1
+      ok "знак после инверсии подтверждён ($direction): PROBE $r0 -> $r1 мм"
+    else
+      # Two failures mean the model is wrong for this machine; a neutral
+      # module is better than a wrong one.
+      warn "инвертированный коэффициент тоже не держит PROBE ($r0 -> $r1): temp_coeff -> 0"
+      zcal_patch "$PROFILE_DIR/local/thermal.cfg" z_thermal_adjust \
+        "# z-cal $(date -u +%Y-%m-%d): sign check failed twice (PROBE $r0 -> $r1), temp_coeff reset to 0 by bringup.sh" \
+        "temp_coeff=0"
+      zcal_deploy_restart
+    fi
   else
-    ok "знак подтверждён: PROBE $r0 -> $r1 мм при +$ZCAL_VERIFY_DELTA C портала"
+    ok "знак подтверждён ($direction): PROBE $r0 -> $r1 мм при ${delta_t} C портала"
   fi
   zcal_finally
   ok "z-cal завершён; отчёт: $ZCAL_REPORT"

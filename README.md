@@ -965,12 +965,17 @@ cd ~/vorons_configs
 | шлюз | 3 × (`G28` + `PROBE`); разброс > 0.05 мм прерывает прогон | отчёт `~/printer_data/.bringup/<id>.z-cal.log` |
 | холодный Z0 | `G28` → `G28 Z` → `PROBE`; `position_endstop -= r0` до `|r0| ≤ 0.05` мм (≤ 3 итерации), затем `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE` (fine pass QGL требует датум в ±0.5) | `printers/<id>/printer.cfg` (managed-head) |
 | таблица eddy | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; якорь 0.01 мм от датума, шум < 0.003 мм, вехи до z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
-| дрейф eddy | стол 125 °C, хотэнд 240 °C, `extruder_heating_z: 50`, exhaust fan 1.0; 10 мин плато, затем `TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3`; якорь 0.01 мм на каждом шаге | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
-| портал | fan off, стол 125 °C; 12 проб (`PROBE` + `z_thermal_adjust.temperature`) с шагом 1.5 °C; линейный фит, размах ≥ 15 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` |
+| дрейф eddy | стол 125 °C, хотэнд 240 °C, `extruder_heating_z` из `local/eddy.cfg` (v24-350: 10), exhaust fan 1.0; 10 мин плато, затем `TEMPERATURE_PROBE_CALIBRATE TARGET=min(T_max-3, 78) STEP=3/2/1`; якорь 0.01 мм на каждом шаге | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
+| портал | fan on до плато датчика eddy (иначе нескомпенсированный дрейф забивает сигнал), затем fan off и ожидание стабилизации; 12 проб (`PROBE`, `z_thermal_adjust.temperature`, температура датчика) с шагом 1.5 °C; гейты n ≥ 8, размах ≥ 15 °C, r² ≥ 0.9, `|temp_coeff|` в 0.0002–0.003 мм/°C, разброс датчика ≤ 2 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` (при провале гейта остаётся 0) |
 
 Проверки после записи: `compensation_enabled=1`, горячий `PROBE` в ±0.15 мм,
-контроль знака `temp_coeff` по прогреву портала ещё на 8 °C (`PROBE` в
-±0.10 мм; при уходе вдвое коэффициент инвертируется и деплоится заново).
+контроль знака `temp_coeff` по сдвигу портала ещё на 8 °C (`PROBE` в ±0.10 мм;
+при уходе вдвое коэффициент инвертируется и деплоится заново, второй провал
+возвращает 0). На уже прогретом портале прогрев невозможен, поэтому проверка
+переходит на охлаждение вытяжным вентилятором. Дрейф eddy снимается первым и
+сразу в рабочем диапазоне: `extruder_heating_z` обязан держать катушку у её
+печатной температуры (74–78 °C при столе 125 °C), иначе кривую, снятую при
+~64 °C, придётся экстраполировать ровно там, где она работает.
 
 Ключевая деталь: autosave-блок `printer.cfg` разбирается последним, поэтому
 старое значение в нём перекрывает и общий файл, и `local/`. Этап сам удаляет
@@ -2335,12 +2340,17 @@ cd ~/vorons_configs
 | gate | 3 × (`G28` + `PROBE`); a spread above 0.05 mm aborts | report `~/printer_data/.bringup/<id>.z-cal.log` |
 | cold Z0 | `G28` → `G28 Z` → `PROBE`; `position_endstop -= r0` until `|r0| ≤ 0.05` mm (≤ 3 iterations), then `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE` (QGL's fine pass needs a datum within ±0.5) | `printers/<id>/printer.cfg` (managed head) |
 | eddy table | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; 0.01 mm anchor from the datum, noise < 0.003 mm, milestones up to z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
-| eddy drift | bed 125 °C, hotend 240 °C, `extruder_heating_z: 50`, exhaust fan 1.0; 10 min plateau, then `TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3`; 0.01 mm anchor at every step | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
-| portal | fan off, bed 125 °C; 12 samples (`PROBE` + `z_thermal_adjust.temperature`) every 1.5 °C; linear fit, span ≥ 15 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` |
+| eddy drift | bed 125 °C, hotend 240 °C, `extruder_heating_z` from `local/eddy.cfg` (v24-350: 10), exhaust fan 1.0; 10 min plateau, then `TEMPERATURE_PROBE_CALIBRATE TARGET=min(T_max-3, 78) STEP=3/2/1`; 0.01 mm anchor at every step | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
+| portal | fan on until the eddy coil plateaus (otherwise uncompensated drift swamps the signal), then fan off and wait for stability; 12 samples (`PROBE`, `z_thermal_adjust.temperature`, coil temperature) every 1.5 °C; gates n ≥ 8, span ≥ 15 °C, r² ≥ 0.9, `|temp_coeff|` within 0.0002–0.003 mm/°C, coil spread ≤ 2 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` (stays 0 when a gate fails) |
 
 Post-write checks: `compensation_enabled=1`, hot `PROBE` within ±0.15 mm, and a
-sign check that warms the portal by another 8 °C (`PROBE` within ±0.10 mm; if it
-drifts twice as far, the coefficient is inverted and deployed again).
+sign check that moves the portal by another 8 °C (`PROBE` within ±0.10 mm; if it
+drifts twice as far, the coefficient is inverted and deployed again, and a
+second failure resets it to 0). On an already warm gantry the warm-up cannot
+happen, so the check cools the frame with the exhaust fan instead. The eddy
+drift is taken over the real operating range first: `extruder_heating_z` must
+put the coil near its printing temperature (74–78 °C at a 125 °C bed), because
+a curve measured at ~64 °C has to be extrapolated exactly where it is used.
 
 Key detail: the autosave block of `printer.cfg` is parsed last, so an old value
 there shadows both the shared file and `local/`. The stage removes exactly the
