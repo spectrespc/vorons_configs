@@ -16,7 +16,7 @@ printers/<id>/
 ├── machine-extras.cfg  # машинные override'ы (managed)
 ├── macros.cfg          # макросы машины (managed)
 ├── moonraker.conf      # Moonraker (managed)
-└── local/*.cfg         # UUID, PID, input shaper; деплоятся в std.config.local/
+└── local/*.cfg         # UUID, PID, input shaper, eddy, thermal; деплоятся в std.config.local/
 ```
 
 `render_profile.py` читает `machine.conf` и собирает `profile.cfg` —
@@ -192,14 +192,18 @@ python3 scripts/check_config.py --stale-check
 ./scripts/bringup.sh --profile my-voron
 ```
 
-Конвейер: `deploy → tmc → motion → z-motion → pid-e → pid-b`. Этап `tmc` берёт
+Конвейер: `deploy → tmc → motion → z-motion → pid-e → pid-b → z-cal`. Этап `tmc` берёт
 моторы из `xy_motor`/`z_motor`/`e_motor`, рейлы `vm_xy`/`vm_ze` и входы чоппера
 `*_tbl/*_toff`; X/Y и Z пересчитываются на
 `--i-factor 1.0 --current-basis peak` (RMS = peak/√2), экструдеры — на
 фактический ток секции (`--run-current`). Этап `z-motion` подбирает
 `max_z_velocity`/`max_z_accel` макросом `TEST_SPEED_Z`: на каждого кандидата —
 scratch-файл в `std.config.local`, рестарт, повторное применение TMC, `G28`,
-выравнивание и прогон; перекос Z-моторов прерывает серию.
+выравнивание и прогон; перекос Z-моторов прерывает серию. Этап `z-cal`
+требует `eddy`/`eddy_f` и `y_frame`: он снимает холодный Z0, таблицу eddy,
+дрейф eddy при 125 °C и `z_thermal_adjust` портала, а результаты пишет в
+`local/eddy.cfg` и `local/thermal.cfg` (см. README, «Холодный Z0 и тепловые
+компенсации»).
 
 ## Как добавить новую пару драйвер/мотор
 

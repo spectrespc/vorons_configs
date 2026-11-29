@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# eval "$(api ...)" and eval "$fit" populate variables shellcheck cannot see.
+# shellcheck disable=SC2154
 # bringup.sh: first-run commissioning pipeline for one printer profile.
 #
 # Stages (fixed order):
@@ -34,21 +36,21 @@ YES=0
 DRY_RUN=0
 STATE_DIR="${BRINGUP_STATE_DIR:-$HOME/printer_data/.bringup}"
 HOLD_SECONDS="${BRINGUP_HOLD_SECONDS:-30}"
-STAGES=(deploy tmc motion z-motion pid-e pid-b done)
+STAGES=(deploy tmc motion z-motion pid-e pid-b z-cal "done")
 DIED=0
 
 usage() {
   cat <<'EOF'
 Usage: bringup.sh -p PROFILE [options]
 
-Первичная настройка машины: deploy -> tmc -> motion -> z-motion -> pid-e -> pid-b -> done.
+Первичная настройка машины: deploy -> tmc -> motion -> z-motion -> pid-e -> pid-b -> z-cal -> done.
 Каждый этап пишет изменения в git-клон ~/vorons_configs, деплоит профиль и
 перезапускает Klipper через Moonraker. Коммит и push делает владелец.
 
   -p, --profile ID   профиль printers/<ID> (обязательно)
       --url URL      Moonraker (по умолчанию http://127.0.0.1:7125)
       --dest DIR     живой каталог Klipper (~/printer_data/config)
-      --from STAGE   начать с этапа (deploy|tmc|motion|z-motion|pid-e|pid-b|done)
+      --from STAGE   начать с этапа (deploy|tmc|motion|z-motion|pid-e|pid-b|z-cal|done)
       --only STAGE   выполнить только этот этап
       --skip LIST    пропустить этапы (через запятую, можно повторять)
       --state-dir D  каталог состояния (по умолчанию ~/printer_data/.bringup)
@@ -60,8 +62,9 @@ Usage: bringup.sh -p PROFILE [options]
   * git status клона пуст (есть что откатить через git checkout);
   * machine.conf валиден, committed profile.cfg не устарел, deploy --check зелёный;
   * uuids.cfg без REPLACE_WITH_;
-  * anchors.cfg без TODO для этапов motion/z-motion;
-  * Moonraker: Klipper ready, печать не идёт, нагреватели < 45 C.
+  * anchors.cfg без TODO для этапов motion/z-motion (z-cal работает с текущими QGL-якорями);
+  * Moonraker: Klipper ready, печать не идёт, нагреватели < 45 C;
+  * z-cal: фича eddy/eddy_f, y_frame и local/{eddy,thermal}.cfg на месте.
 
 Откат: git -C ~/vorons_configs checkout . && scripts/deploy_configs.sh -p ID -b,
 затем POST /machine/restart (на Moonraker v0.10 — /machine/services/restart).
@@ -80,6 +83,9 @@ warn() { printf 'WARNING: %s\n' "$*" >&2; }
 
 CURRENT_STAGE=""
 fail_current_stage() {
+  if [[ "$CURRENT_STAGE" == "z-cal" ]] && (( ! DRY_RUN )); then
+    zcal_finally
+  fi
   if [[ -n "$CURRENT_STAGE" ]] && (( ! DRY_RUN )); then
     state finish --stage "$CURRENT_STAGE" --status fail >/dev/null 2>&1 || true
   fi
@@ -126,6 +132,25 @@ trap cleanup EXIT
 
 api() { "${API[@]}" "$@"; }
 state() { "${STATE[@]}" "$@"; }
+
+# Read one value of a Moonraker object query: ``query`` prints JSON on stdout,
+# ``jget a.b.c`` walks the dotted path.  Used for the z-cal polling loops.
+jget() {
+  "$PYTHON_BIN" -c '
+import json, sys
+data = json.load(sys.stdin)
+for part in sys.argv[1].split("."):
+    if not part:
+        continue
+    data = data[int(part)] if part.isdigit() else data[part]
+if isinstance(data, bool):
+    print("true" if data else "false")
+else:
+    print(data)
+' "$1"
+}
+
+thermal() { "$PYTHON_BIN" "$LIB/bringup_thermal.py" "$@"; }
 
 stage_index() {
   local wanted=$1 index=0 stage
@@ -244,6 +269,28 @@ stage_preflight() {
       gate_fail "anchors.cfg содержит TODO: этапы motion/z-motion запрещены до измерений"
     else
       warn "anchors.cfg содержит TODO (этапы motion/z-motion пропущены, это допустимо)"
+    fi
+  fi
+
+  if stage_enabled z-cal; then
+    local features board
+    features="$(sed -n 's/^features=//p' "$PROFILE_DIR/machine.conf" | head -n 1)"
+    board="$(sed -n 's/^board=//p' "$PROFILE_DIR/machine.conf" | head -n 1)"
+    case ",$features," in
+      *,eddy,*|*,eddy_f,*) ;;
+      *) gate_fail "z-cal требует фичу eddy или eddy_f в machine.conf" ;;
+    esac
+    case ",$features," in
+      *,y_frame,*) ;;
+      *) gate_fail "z-cal требует фичу y_frame (портал должен иметь термистор)" ;;
+    esac
+    [[ -f "$PROFILE_DIR/local/eddy.cfg" ]] \
+      || gate_fail "нет $PROFILE_DIR/local/eddy.cfg (запустите deploy или восстановите файл)"
+    [[ -f "$PROFILE_DIR/local/thermal.cfg" ]] \
+      || gate_fail "нет $PROFILE_DIR/local/thermal.cfg (запустите deploy или восстановите файл)"
+    if [[ -n "$board" ]] && ! grep -q '^\[z_thermal_adjust\]' \
+        "$REPO/std.configs/sensors/y-frame/$board.cfg" 2>/dev/null; then
+      gate_fail "std.configs/sensors/y-frame/$board.cfg не объявляет [z_thermal_adjust]"
     fi
   fi
 
@@ -449,9 +496,505 @@ TEMPERATURE_WAIT SENSOR=$sensor MINIMUM=$((target - 1))" >/dev/null; then
 stage_pid_e() { pid_stage extruder 250 extruder 1500 "S5 pid-e"; }
 stage_pid_b() { pid_stage heater_bed 120 heater_bed 2700 "S6 pid-b"; }
 
+# ---------------------------------------------------------------- z-cal
+#
+# Cold Z0 + eddy table + thermal compensation.  Order is not negotiable: the
+# Z endstop datum and the eddy table are cold references, so homing, QGL and
+# PROBE_EDDY_CURRENT_CALIBRATE run before any heater is switched on.  The bed
+# is then warmed with the exhaust fan on (probe drift only), and finally the
+# fan is switched off so the gantry warms into z_thermal_adjust.
+#
+# Nothing is persisted with SAVE_CONFIG: pending values are harvested, written
+# to printers/<id>/local/{eddy,thermal}.cfg, deployed and applied by a restart.
+# The live autosave block is parsed last, so the same options are removed from
+# it (with a backup) or they would shadow the repository values.
+
+ZCAL_EDDY="${ZCAL_EDDY:-fly_eddy_probe}"
+ZCAL_EDDY_SECTION="probe_eddy_current $ZCAL_EDDY"
+ZCAL_TEMP_SECTION="temperature_probe $ZCAL_EDDY"
+ZCAL_ANCHOR_Z="${ZCAL_ANCHOR_Z:-0.01}"
+ZCAL_BED="${ZCAL_BED:-125}"
+ZCAL_EXTRUDER="${ZCAL_EXTRUDER:-240}"
+ZCAL_SAMPLE_STEP="${ZCAL_SAMPLE_STEP:-1.5}"
+ZCAL_SAMPLE_COUNT="${ZCAL_SAMPLE_COUNT:-12}"
+ZCAL_SAMPLE_TIMEOUT="${ZCAL_SAMPLE_TIMEOUT:-900}"
+ZCAL_VERIFY_DELTA="${ZCAL_VERIFY_DELTA:-8}"
+ZCAL_REPORT="${ZCAL_REPORT:-$STATE_DIR/$PROFILE.z-cal.log}"
+ZCAL_ACTIVE=0
+ZCAL_COEFF_WRITTEN=0
+
+zcal_note() {
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$ZCAL_REPORT"
+}
+
+zcal_finally() {
+  (( ZCAL_ACTIVE )) || return 0
+  api --timeout 20 gcode "TURN_OFF_HEATERS" >/dev/null 2>&1 || true
+  api --timeout 15 gcode "M107" >/dev/null 2>&1 || true
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null 2>&1 || true
+  api --timeout 15 gcode "SET_IDLE_TIMEOUT TIMEOUT=1800" >/dev/null 2>&1 || true
+  ZCAL_ACTIVE=0
+}
+
+zcal_idle() { api --timeout 15 gcode "SET_IDLE_TIMEOUT TIMEOUT=7200" >/dev/null; }
+
+cfg_get() {
+  "$PYTHON_BIN" -c '
+import re, sys
+path, section, option = sys.argv[1:4]
+current = None
+for line in open(path, encoding="utf-8"):
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        current = stripped[1:-1].strip()
+    elif current == section and not stripped.startswith("#"):
+        match = re.match(r"%s\\s*[:=]\\s*(\\S+)" % re.escape(option), stripped)
+        if match:
+            print(match.group(1))
+            break
+' "$1" "$2" "$3"
+}
+
+probe_z() {
+  api --timeout 120 gcode "PROBE" >/dev/null
+  api query probe | jget probe.last_probe_position.2
+}
+
+zcal_stat() {
+  "$PYTHON_BIN" -c '
+import sys
+values = [float(value) for value in sys.argv[1:]]
+mean = sum(values) / len(values)
+print("mean=%.4f" % mean)
+print("spread=%.4f" % (max(values) - min(values)))
+' "$@"
+}
+
+zcal_anchor_step() {
+  thermal anchor-step --url "$URL" --target-z "$ZCAL_ANCHOR_Z"
+}
+
+zcal_anchor_once() {
+  local deadline=$((SECONDS + ${1:-300})) rc
+  while (( SECONDS < deadline )); do
+    rc=0
+    zcal_anchor_step || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      3) sleep 1 ;;
+      *) die "anchor-step: ручной шаг отклонён (код $rc)" ;;
+    esac
+  done
+  die "manual_probe не активировался за ${1:-300} с"
+}
+
+zcal_anchor_until_done() {
+  local deadline=$((SECONDS + ${1:-7200})) rc active
+  while (( SECONDS < deadline )); do
+    rc=0
+    zcal_anchor_step || rc=$?
+    if (( rc == 0 )); then
+      sleep 2
+      continue
+    fi
+    if (( rc != 3 )); then
+      die "anchor-step: ручной шаг отклонён (код $rc)"
+    fi
+    active="$(api query "$ZCAL_TEMP_SECTION" \
+      | jget "$ZCAL_TEMP_SECTION.in_calibration")"
+    [[ "$active" == "false" ]] && return 0
+    sleep 2
+  done
+  die "TEMPERATURE_PROBE_CALIBRATE не завершился за ${1:-7200} с"
+}
+
+zcal_deploy_restart() {
+  deploy_and_restart
+  zcal_idle
+}
+
+zcal_clear_autosave() {
+  local section=$1 option
+  shift
+  [[ -f "$DEST/printer.cfg" ]] \
+    || die "нет $DEST/printer.cfg: сначала выполните deploy"
+  for option in "$@"; do
+    thermal autosave-clear --file "$DEST/printer.cfg" --section "$section" \
+      --option "$option" --backup > "$TMP_DIR/autosave.txt" \
+      || die "не удалось очистить autosave [$section] $option"
+    sed -n 's/^\(changed\|backup\)=/  \1=/p' "$TMP_DIR/autosave.txt"
+  done
+}
+
+zcal_patch() {
+  local file=$1 section=$2 comment=$3
+  shift 3
+  local args=()
+  while (($#)); do
+    args+=(--set "$1")
+    shift
+  done
+  thermal patch --file "$file" --section "$section" --comment "$comment" \
+    "${args[@]}" | sed -n 's/^\(changed\|file\)=/  \1=/p'
+}
+
+zcal_harvest() {
+  local section=$1 keys=$2 out=$3
+  api query configfile > "$TMP_DIR/configfile.json"
+  thermal harvest --file "$TMP_DIR/configfile.json" --section "$section" \
+    --keys "$keys" --out "$out" \
+    || die "в save_config_pending нет [$section] $keys (калибровка не сохранилась?)"
+}
+
+zcal_gate_repeatability() {
+  local readings=() i stats
+  step "z-cal 0: шлюз повторяемости хома (3 x G28 + PROBE)"
+  for i in 1 2 3; do
+    api --timeout 900 gcode "G28" >/dev/null
+    readings+=("$(probe_z)")
+    zcal_note "home_repeat_$i=${readings[-1]}"
+  done
+  stats="$(zcal_stat "${readings[@]}")"
+  eval "$stats"
+  ok "хом: mean=$mean spread=$spread (${readings[*]})"
+  "$PYTHON_BIN" -c '
+import sys
+mean, spread = float(sys.argv[1]), float(sys.argv[2])
+if spread > 0.05:
+    sys.exit("разброс хома %.3f мм > 0.05: датум Z гуляет, калибровка была бы мусором" % spread)
+if abs(mean) > 0.05:
+    print("WARNING: среднее %.3f мм вне 0.05; шаг 1 скорректирует position_endstop" % mean)
+' "$mean" "$spread" || die "шлюз повторяемости хома не пройден"
+  zcal_note "home_gate mean=$mean spread=$spread"
+}
+
+zcal_cold_zero() {
+  local iteration r0 endstop new
+  step "z-cal 1: холодный Z0 (G28 -> QGL -> G28 Z -> PROBE)"
+  api --timeout 900 gcode "G28" >/dev/null
+  api --timeout 1800 gcode "QUAD_GANTRY_LEVEL" >/dev/null
+  api --timeout 900 gcode "G28 Z" >/dev/null
+  r0="$(probe_z)"
+  zcal_note "cold_zero_initial=$r0"
+  for iteration in 1 2 3; do
+    if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.05 else 1)' "$r0"; then
+      ok "Z0: PROBE=$r0 мм, датум в допуске"
+      return 0
+    fi
+    endstop="$(cfg_get "$PROFILE_DIR/printer.cfg" stepper_z position_endstop)"
+    new="$("$PYTHON_BIN" -c 'print("%.4f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+      "${endstop:-0}" "$r0")"
+    warn "Z0 итерация $iteration: PROBE=$r0, position_endstop $endstop -> $new"
+    zcal_patch "$PROFILE_DIR/printer.cfg" stepper_z \
+      "# z-cal cold Z0 $(date -u +%Y-%m-%d): PROBE $r0 -> position_endstop $new by bringup.sh" \
+      "position_endstop=$new"
+    zcal_clear_autosave stepper_z position_endstop
+    zcal_deploy_restart
+    api --timeout 900 gcode "G28 Z" >/dev/null
+    r0="$(probe_z)"
+    zcal_note "cold_zero_iter_$iteration=$r0"
+  done
+  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.05 else 1)' "$r0" \
+    || die "Z0 не сошёлся: PROBE=$r0 > 0.05 мм после 3 итераций"
+  ok "Z0: PROBE=$r0 мм"
+}
+
+zcal_eddy_table() {
+  local cursor store noise last_z
+  step "z-cal 2: таблица eddy на холодном столе"
+  api --timeout 900 gcode "G28" >/dev/null
+  api --timeout 120 gcode "G1 Z5 F600" >/dev/null
+  cursor="$(api cursor)"
+  api --timeout 60 gcode "PROBE_EDDY_CURRENT_CALIBRATE CHIP=$ZCAL_EDDY MANUAL_METHOD=manual" >/dev/null
+  zcal_anchor_once 300
+  api --timeout 900 wait-marker --marker "Total frequency range" --since "$cursor" \
+    > "$TMP_DIR/eddy-store.json"
+  store="$TMP_DIR/eddy-store.json"
+  noise="$(sed -n 's/.*noise \([0-9.]*\)mm.*/\1/p' "$store" | tail -n 1)"
+  last_z="$(sed -n 's/.*"z: \([0-9.]*\) #.*/\1/p' "$store" | tail -n 1)"
+  [[ -n "$noise" ]] || die "в выводе калибровки нет строки probe_eddy_current: noise"
+  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 0.003 else 1)' "$noise" \
+    || die "шум eddy $noise мм >= 0.003: плохой контакт катушки или наводки"
+  zcal_note "eddy_noise=$noise last_milestone_z=${last_z:-?}"
+  if [[ -n "$last_z" ]]; then
+    "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= 2.99 else 1)' "$last_z" \
+      || die "калибровка eddy остановилась на z=$last_z (< 3.0): таблица неполная"
+  fi
+  zcal_harvest "$ZCAL_EDDY_SECTION" calibrate "$TMP_DIR/eddy-table.json"
+  zcal_harvest "$ZCAL_TEMP_SECTION" calibration_temp "$TMP_DIR/eddy-temp.json"
+  thermal patch --file "$PROFILE_DIR/local/eddy.cfg" --section "$ZCAL_EDDY_SECTION" \
+    --from-json "$TMP_DIR/eddy-table.json" \
+    --comment "# captured {date} by bringup.sh z-cal: PROBE_EDDY_CURRENT_CALIBRATE, noise ${noise} mm" \
+    | sed -n 's/^changed=/  changed=/p'
+  thermal patch --file "$PROFILE_DIR/local/eddy.cfg" --section "$ZCAL_TEMP_SECTION" \
+    --from-json "$TMP_DIR/eddy-temp.json" \
+    --comment "# captured {date} by bringup.sh z-cal: mean probe temperature of the table" \
+    | sed -n 's/^changed=/  changed=/p'
+  zcal_clear_autosave "$ZCAL_EDDY_SECTION" calibrate
+  zcal_clear_autosave "$ZCAL_TEMP_SECTION" calibration_temp
+  zcal_deploy_restart
+  api --timeout 900 gcode "G28" >/dev/null
+  local r
+  r="$(probe_z)"
+  zcal_note "anchor_check=$r"
+  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.05 else 1)' "$r" \
+    || die "проверка якоря после таблицы: PROBE=$r > 0.05 мм"
+  ok "eddy: noise=$noise мм, якорь PROBE=$r мм"
+}
+
+zcal_thermal_setup() {
+  step "z-cal 3a: условия TEMPERATURE_PROBE_CALIBRATE"
+  zcal_patch "$PROFILE_DIR/local/eddy.cfg" "$ZCAL_TEMP_SECTION" \
+    "# z-cal $(date -u +%Y-%m-%d): drift-calibration conditions (bed ${ZCAL_BED} C, fan on)" \
+    "calibration_bed_temp=$ZCAL_BED" \
+    "calibration_extruder_temp=$ZCAL_EXTRUDER" \
+    "extruder_heating_z=50" \
+    "max_validation_temp=80"
+  zcal_clear_autosave "$ZCAL_TEMP_SECTION" calibration_bed_temp \
+    calibration_extruder_temp extruder_heating_z max_validation_temp
+  zcal_deploy_restart
+  local value
+  for value in calibration_bed_temp="$ZCAL_BED" calibration_extruder_temp="$ZCAL_EXTRUDER" \
+      extruder_heating_z=50 max_validation_temp=80; do
+    ok "eddy.cfg $value"
+  done
+}
+
+ZCAL_PLATEAU=""
+
+zcal_measure_plateau() {
+  local t tmax=-999 i
+  step "z-cal 3b: разведка плато датчика (стол ${ZCAL_BED} C, fan on, 10 мин)"
+  api --timeout 900 gcode "G28" >/dev/null
+  api --timeout 120 gcode "G1 Z50 F600" >/dev/null
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=1.0" >/dev/null
+  api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
+  api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
+  api --timeout 15 gcode "M104 S$ZCAL_EXTRUDER" >/dev/null
+  api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=$((ZCAL_EXTRUDER - 2))" >/dev/null
+  for i in $(seq 1 60); do
+    t="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
+    tmax="$("$PYTHON_BIN" -c 'print(max(float(sys.argv[1]), float(sys.argv[2])))' "$t" "$tmax")"
+    sleep 10
+  done
+  ZCAL_PLATEAU="$tmax"
+  zcal_note "plateau=$tmax"
+}
+
+zcal_eddy_drift() {
+  local tmax target current deadline
+  zcal_thermal_setup
+  zcal_measure_plateau
+  tmax="$ZCAL_PLATEAU"
+  target="$("$PYTHON_BIN" -c 'print("%.2f" % (float(sys.argv[1]) - 3.0))' "$tmax")"
+  # The calibration steps upward from the current probe temperature; cool the
+  # hotend until at least four 3 C steps fit below TARGET.
+  api --timeout 15 gcode "M104 S0" >/dev/null
+  deadline=$((SECONDS + 900))
+  while (( SECONDS < deadline )); do
+    current="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
+    if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) - 12.0 else 1)' \
+        "$current" "$tmax"; then
+      break
+    fi
+    sleep 15
+  done
+  current="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
+  zcal_note "drift_target=$target start_temp=$current"
+  api --timeout 60 gcode "TEMPERATURE_PROBE_CALIBRATE PROBE=$ZCAL_EDDY TARGET=$target STEP=3 MANUAL_METHOD=manual" >/dev/null
+  zcal_anchor_until_done 7200
+  zcal_harvest "$ZCAL_TEMP_SECTION" drift_calibration,drift_calibration_min_temp \
+    "$TMP_DIR/drift.json"
+  thermal patch --file "$PROFILE_DIR/local/eddy.cfg" --section "$ZCAL_TEMP_SECTION" \
+    --from-json "$TMP_DIR/drift.json" \
+    --comment "# captured {date} by bringup.sh z-cal: TEMPERATURE_PROBE_CALIBRATE, bed ${ZCAL_BED} C, target ${target} C, fan on" \
+    | sed -n 's/^changed=/  changed=/p'
+  zcal_clear_autosave "$ZCAL_TEMP_SECTION" drift_calibration drift_calibration_min_temp
+  zcal_deploy_restart
+  local enabled
+  enabled="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.compensation_enabled")"
+  [[ "$enabled" == "true" ]] || die "компенсация дрейфа eddy не включилась (compensation_enabled=$enabled)"
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=1.0" >/dev/null
+  api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
+  api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
+  api --timeout 900 gcode "G28" >/dev/null
+  local r
+  r="$(probe_z)"
+  zcal_note "hot_probe=$r"
+  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.15 else 1)' "$r" \
+    || die "горячий стол: PROBE=$r > 0.15 мм при включённой компенсации"
+  ok "eddy drift: target=${target} C, compensation_enabled=1, горячий PROBE=$r мм"
+}
+
+ZCAL_SAMPLES_FILE=""
+
+zcal_portal_samples() {
+  local samples="[" count=0 last_t="" t r deadline
+  step "z-cal 4a: нагрев портала (fan off, стол ${ZCAL_BED} C) и пробы"
+  api --timeout 15 gcode "M104 S0" >/dev/null
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
+  api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
+  api --timeout 120 gcode "G1 Z5 F600" >/dev/null
+  api --timeout 900 gcode "G28 Z" >/dev/null
+  t="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
+  last_t="$t"
+  r="$(probe_z)"
+  samples+="[${t},${r}]"
+  count=1
+  while (( count < ZCAL_SAMPLE_COUNT )); do
+    deadline=$((SECONDS + ZCAL_SAMPLE_TIMEOUT))
+    while (( SECONDS < deadline )); do
+      t="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
+      if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) >= float(sys.argv[3]) else 1)' \
+          "$t" "$last_t" "$ZCAL_SAMPLE_STEP"; then
+        break
+      fi
+      sleep 15
+    done
+    if (( SECONDS >= deadline )); then
+      warn "портал не нагрелся на ${ZCAL_SAMPLE_STEP} C за ${ZCAL_SAMPLE_TIMEOUT} с; серия остановлена"
+      break
+    fi
+    r="$(probe_z)"
+    samples+=",[${t},${r}]"
+    last_t="$t"
+    count=$((count + 1))
+    zcal_note "portal_sample_$count t=$t reading=$r"
+  done
+  samples+="]"
+  ZCAL_SAMPLES_FILE="$TMP_DIR/portal-samples.json"
+  printf '%s\n' "$samples" > "$ZCAL_SAMPLES_FILE"
+  zcal_note "portal_samples=$count"
+}
+
+zcal_portal() {
+  local fit coeff span delta_t
+  zcal_portal_samples
+  fit="$(thermal coeff --samples "$ZCAL_SAMPLES_FILE")"
+  eval "$fit"
+  span="$span_mm"
+  zcal_note "portal_fit n=$n t=${t_min}..${t_max} span_mm=$span slope=$slope r2=$r2"
+  delta_t="$("$PYTHON_BIN" -c 'print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+    "$t_max" "$t_min")"
+  # A tiny span makes the coefficient meaningless: warn and leave the neutral 0.
+  if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if (float(sys.argv[1]) - float(sys.argv[2])) >= 15.0 else 1)' \
+      "$t_max" "$t_min"; then
+    warn "размах портала $delta_t C < 15 C: temp_coeff не записан (нейтральный 0)"
+    return 0
+  fi
+  coeff="$("$PYTHON_BIN" -c 'print("%.5f" % float(sys.argv[1]))' "$temp_coeff")"
+  thermal patch --file "$PROFILE_DIR/local/thermal.cfg" --section z_thermal_adjust \
+    --set "temp_coeff=$coeff" \
+    --set max_z_adjustment=1.5 --set z_adjust_off_above=40 \
+    --comment "# fitted {date} by bringup.sh z-cal: n=$n T=${t_min}..${t_max} C, slope=$slope mm/C, r2=$r2, span=$span mm" \
+    | sed -n 's/^changed=/  changed=/p'
+  zcal_deploy_restart
+  ZCAL_COEFF_WRITTEN=1
+  zcal_note "portal_coeff=$coeff"
+  ok "z_thermal_adjust: temp_coeff=$coeff (slope=$slope, r2=$r2, span=$delta_t C)"
+}
+
+stage_z_cal() {
+  step "S7 z-cal: холодный Z0, таблица eddy, тепловые компенсации"
+  if (( DRY_RUN )); then
+    cat <<EOF
+plan: SET_IDLE_TIMEOUT 7200; оператор подтверждает: филамент выгружен, стол холодный, сопло чистое
+plan: шлюз 3 x (G28 + PROBE), разброс <= 0.05 мм
+plan: G28 -> QUAD_GANTRY_LEVEL -> G28 Z -> PROBE; position_endstop -= r0 до |r0| <= 0.05 (<=3 итерации)
+plan: PROBE_EDDY_CURRENT_CALIBRATE CHIP=$ZCAL_EDDY MANUAL_METHOD=manual; anchor-step -> ACCEPT на Z=$ZCAL_ANCHOR_Z
+plan: harvest calibrate + calibration_temp -> printers/$PROFILE/local/eddy.cfg, autosave-clear, deploy, G28 + PROBE
+plan: calibration_bed_temp=$ZCAL_BED, calibration_extruder_temp=$ZCAL_EXTRUDER, heating_z=50, max_validation_temp=80
+plan: plateau 10 мин (fan on), TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3, anchor loop
+plan: harvest drift_calibration + min_temp -> local/eddy.cfg, autosave-clear, deploy, hot PROBE <= 0.15 мм
+plan: fan off, стол $ZCAL_BED: $ZCAL_SAMPLE_COUNT проб (шаг $ZCAL_SAMPLE_STEP C, до 15 C размаха) -> coeff -> local/thermal.cfg -> deploy
+plan: проверка знака: +$ZCAL_VERIFY_DELTA C портала, PROBE в +/-0.10 мм; иначе инверсия и повтор
+EOF
+    return 0
+  fi
+  if (( ! YES )); then
+    if [[ ! -t 0 ]]; then
+      die "этап z-cal требует подтверждения оператора (--yes в неинтерактивном режиме)"
+    fi
+    echo "ВНИМАНИЕ: стол будет нагрет до $ZCAL_BED C, хотэнд до $ZCAL_EXTRUDER C."
+    echo "Филамент выгружен, сопло чистое, стол холодный? Оператор у E-stop?"
+    read -r -p "Продолжить? [y/N] " answer
+    case "$answer" in
+      y|Y|yes|Yes|да|Да) ;;
+      *) die "оператор не подтвердил этап z-cal" ;;
+    esac
+  fi
+  ZCAL_ACTIVE=1
+  mkdir -p -- "$STATE_DIR"
+  zcal_note "z-cal start profile=$PROFILE repo=$(git -C "$REPO" rev-parse --short HEAD)"
+  api --timeout 15 gcode "SET_IDLE_TIMEOUT TIMEOUT=7200" >/dev/null
+  api --timeout 15 gcode "M104 S0" >/dev/null
+  api --timeout 15 gcode "M140 S0" >/dev/null
+  api --timeout 15 gcode "M107" >/dev/null
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  zcal_gate_repeatability
+  zcal_cold_zero
+  zcal_eddy_table
+  zcal_eddy_drift
+  zcal_portal
+  # Closed-loop sign check: after the restart the module holds the current
+  # temperature as reference, so a further warm-up must not move the probe.
+  if (( ! ZCAL_COEFF_WRITTEN )); then
+    warn "temp_coeff не записан (малый размах): проверка знака пропущена"
+    zcal_finally
+    ok "z-cal завершён без коэффициента портала; отчёт: $ZCAL_REPORT"
+    return 0
+  fi
+  step "z-cal 4b: проверка знака (портал +$ZCAL_VERIFY_DELTA C)"
+  # The restart above switched the heaters off; warm the bed again so the
+  # gantry keeps rising after the reference is captured.
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
+  api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
+  api --timeout 900 gcode "G28 Z" >/dev/null
+  local t0 r0 t1 r1 delta_t
+  t0="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
+  r0="$(probe_z)"
+  local deadline=$((SECONDS + 1800))
+  while (( SECONDS < deadline )); do
+    t1="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
+    if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) >= float(sys.argv[3]) else 1)' \
+        "$t1" "$t0" "$ZCAL_VERIFY_DELTA"; then
+      break
+    fi
+    sleep 15
+  done
+  r1="$(probe_z)"
+  zcal_note "sign_check t0=$t0 r0=$r0 t1=$t1 r1=$r1"
+  delta_t="$("$PYTHON_BIN" -c 'print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+    "$t1" "$t0")"
+  if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) >= float(sys.argv[3]) else 1)' \
+      "$t1" "$t0" "$ZCAL_VERIFY_DELTA"; then
+    warn "портал нагрелся на $delta_t C < $ZCAL_VERIFY_DELTA C: проверку знака повторить вручную"
+  elif ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1]) - float(sys.argv[2])) <= 0.10 else 1)' \
+      "$r1" "$r0"; then
+    # Compensation is supposed to keep the probe flat; a drift that doubles
+    # means the sign.  Invert in the repository and redeploy, then leave the
+    # confirmation to the next run (the gantry is already at the plateau).
+    local coeff inverted
+    coeff="$(cfg_get "$PROFILE_DIR/local/thermal.cfg" z_thermal_adjust temp_coeff)"
+    inverted="$("$PYTHON_BIN" -c 'print("%.5f" % (-float(sys.argv[1])))' "$coeff")"
+    warn "PROBE ушёл с $r0 до $r1 мм за +$delta_t C: инвертирую temp_coeff $coeff -> $inverted"
+    zcal_patch "$PROFILE_DIR/local/thermal.cfg" z_thermal_adjust \
+      "# z-cal sign flip $(date -u +%Y-%m-%d): PROBE $r0 -> $r1 at +$delta_t C, temp_coeff inverted by bringup.sh" \
+      "temp_coeff=$inverted"
+    zcal_deploy_restart
+    zcal_note "sign_check FAILED r0=$r0 r1=$r1; coeff inverted to $inverted"
+  else
+    ok "знак подтверждён: PROBE $r0 -> $r1 мм при +$ZCAL_VERIFY_DELTA C портала"
+  fi
+  zcal_finally
+  ok "z-cal завершён; отчёт: $ZCAL_REPORT"
+}
+
 stage_done() {
-  step "S7 finalize: сводка для коммита"
-  local vm_xy vm_ze velocity accel pid_list status
+  step "S8 finalize: сводка для коммита"
+  local vm_xy vm_ze velocity accel pid_list status zcal
   vm_xy="$(sed -n 's/^vm_xy=//p' "$PROFILE_DIR/machine.conf" | head -n 1)"
   vm_ze="$(sed -n 's/^vm_ze=//p' "$PROFILE_DIR/machine.conf" | head -n 1)"
   pid_list=""
@@ -464,6 +1007,10 @@ stage_done() {
     fi
   done
   pid_list="${pid_list:-—}"
+  zcal="—"
+  if [[ "$(state show | sed -n 's/^status_z_cal=//p')" == "ok" ]]; then
+    zcal="on"
+  fi
   velocity="—"
   accel="—"
   if (( ! DRY_RUN )); then
@@ -482,7 +1029,7 @@ print("accel=%s" % data.get("max_accel", "?"))
   git -C $REPO diff
 
 Предлагаемое сообщение коммита:
-  bringup($PROFILE): tmc@${vm_xy}/${vm_ze}, v/a=${velocity}/${accel}, pid ${pid_list}
+  bringup($PROFILE): tmc@${vm_xy}/${vm_ze}, v/a=${velocity}/${accel}, pid ${pid_list}, z-cal ${zcal}
 
 Деплой уже выполнен; push и тег версии — по команде владельца.
 EOF

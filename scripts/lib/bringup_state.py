@@ -39,7 +39,8 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-STAGES = ("deploy", "tmc", "motion", "pid-e", "pid-b", "done")
+STAGES = ("deploy", "tmc", "motion", "z-motion", "pid-e", "pid-b", "z-cal",
+          "done")
 STATUSES = ("ok", "fail", "skip")
 
 
@@ -194,6 +195,12 @@ def selftest() -> int:
     failures = doctest.testmod(sys.modules[__name__], verbose=False)
     print("doctest: %d failed, %d run" % (failures.failed, failures.attempted))
     bad = failures.failed
+    # bringup.sh records every stage it runs; a stage missing here makes
+    # ``finish --stage X`` exit 2, and bringup.sh hides that with "|| true".
+    for stage in ("motion", "z-motion", "z-cal"):
+        if stage not in STAGES:
+            bad += 1
+            print("MISMATCH: stage %r missing from STAGES" % stage)
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "state.json")
         state = load(path, "demo")

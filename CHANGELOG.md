@@ -12,6 +12,55 @@ Every entry is provided in Russian and English.
 
 ### Added / Добавлено
 
+- **RU:** Этап `z-cal` в `scripts/bringup.sh` и ядро
+  `scripts/lib/bringup_thermal.py`: холодный Z0 после QGL, таблица eddy на
+  холодном столе, компенсация дрейфа eddy при рабочем столе 125 °C и
+  коэффициент `z_thermal_adjust` портала. Порядок фаз фиксирован: концевик Z и
+  таблица eddy — холодные опоры, поэтому хоминг, QGL и
+  `PROBE_EDDY_CURRENT_CALIBRATE` идут до включения нагревателей. Значения не
+  пишутся через `SAVE_CONFIG`: `save_config_pending_items` разбирается в
+  `printers/<id>/local/{eddy,thermal}.cfg`, деплоится и применяется
+  перезапуском; те же опции удаляются из живого autosave-блока (с бэкапом),
+  иначе он перекрывает файл из git. Инструмент умеет `anchor-step`
+  (`TESTZ`+`ACCEPT` к якорю 0.01 мм, код 3 = ждать), `harvest`, идемпотентный
+  `patch` (одно- и многострочные значения), `autosave-clear` и линейный фит
+  `coeff` с округлением `temp_coeff` до 1e-5; офлайн-`selftest` поднимает
+  mock Moonraker.
+  **EN:** New `z-cal` stage in `scripts/bringup.sh` and the
+  `scripts/lib/bringup_thermal.py` core: cold Z0 after QGL, the eddy table on a
+  cold bed, eddy drift compensation at the 125 °C working bed and the portal
+  `z_thermal_adjust` coefficient. The phase order is fixed: the Z endstop and
+  the eddy table are cold references, so homing, QGL and
+  `PROBE_EDDY_CURRENT_CALIBRATE` run before any heater is switched on. Values
+  never go through `SAVE_CONFIG`: `save_config_pending_items` is written to
+  `printers/<id>/local/{eddy,thermal}.cfg`, deployed and applied by a restart;
+  the same options are removed from the live autosave block (with a backup),
+  otherwise it shadows the git file. The tool provides `anchor-step`
+  (`TESTZ`+`ACCEPT` to the 0.01 mm anchor, exit 3 = wait), `harvest`, an
+  idempotent `patch` (single- and multi-line values), `autosave-clear` and a
+  linear `coeff` fit that rounds `temp_coeff` to 1e-5; the offline `selftest`
+  starts a mock Moonraker.
+
+- **RU:** `[z_thermal_adjust]` для портала: `std.configs/sensors/y-frame/*.cfg`
+  больше не объявляют `[temperature_sensor y_frame]`, а сразу отдают TH0 модулю
+  компенсации с нейтральным `temp_coeff: 0` (Klipper не может зарегистрировать
+  один термистор дважды). Измеренный коэффициент машины живёт в
+  `printers/v24-350/local/thermal.cfg`; чтение остаётся доступно как
+  `z_thermal_adjust: temperature`. `PRINT_START` профиля v24-350 принимает
+  `EXTRUDER=`/`BED=`, сначала холодно хомится и выравнивает портал, и только
+  потом включает нагрев — так `ref_temperature` модуля берётся на холодной
+  машине. Стартовый скрипт слайсера теперь вызывает
+  `PRINT_START EXTRUDER=255 BED=100` без отдельного нагрева.
+  **EN:** Portal `[z_thermal_adjust]`: `std.configs/sensors/y-frame/*.cfg` no
+  longer declare `[temperature_sensor y_frame]`; TH0 feeds the compensation
+  module directly with a neutral `temp_coeff: 0` (Klipper cannot register one
+  thermistor twice). The measured machine coefficient lives in
+  `printers/v24-350/local/thermal.cfg`; the reading stays visible as
+  `z_thermal_adjust: temperature`. The v24-350 `PRINT_START` accepts
+  `EXTRUDER=`/`BED=`, homes and levels cold first and only then heats, so the
+  module captures `ref_temperature` on a cold machine. The slicer start script
+  now calls `PRINT_START EXTRUDER=255 BED=100` without pre-heating.
+
 - **RU:** Схема `machine.conf` v2: явные ключи всего железа — `kinematics`,
   `z_count`, `leveling`, `xy_motor`, `z_driver`, `z_motor`, `e_motor` рядом с
   `xy_driver` (теперь только микросхема драйвера). `render_profile.py`
@@ -197,6 +246,25 @@ Every entry is provided in Russian and English.
   removed.
 
 ### Changed / Изменено
+
+- **RU:** Таблица eddy и `calibration_temp` стенда v24-350 убраны из общего
+  `std.configs/sht36-v3.eddy-f.cfg` и перенесены в
+  `printers/v24-350/local/eddy.cfg` вместе с условиями
+  `TEMPERATURE_PROBE_CALIBRATE` (`calibration_bed_temp: 125`,
+  `calibration_extruder_temp: 240`, `extruder_heating_z: 50`,
+  `max_validation_temp: 80`). Причина: таблица зависит от катушки, стола и
+  `reg_drive_current` конкретной машины; прецедент — `local/pid.cfg` и
+  `local/input.shaper.cfg`. Общий модуль снова описывает только железо, а
+  `check_config.py` считает `/local/` слоем переопределений.
+  **EN:** The v24-350 eddy table and `calibration_temp` moved out of the shared
+  `std.configs/sht36-v3.eddy-f.cfg` into `printers/v24-350/local/eddy.cfg`,
+  together with the `TEMPERATURE_PROBE_CALIBRATE` conditions
+  (`calibration_bed_temp: 125`, `calibration_extruder_temp: 240`,
+  `extruder_heating_z: 50`, `max_validation_temp: 80`). The table depends on
+  the coil, bed and `reg_drive_current` of one machine; the precedent is
+  `local/pid.cfg` and `local/input.shaper.cfg`. The shared module describes the
+  hardware only again, and `check_config.py` treats `/local/` as an override
+  layer.
 
 - **RU:** PID экструдера стенда v24-350 перекалиброван на рабочую температуру
   270 °C: `pid_Kp/pid_Ki/pid_Kd` 32.208/2.497/103.871 → 15.996/10.664/5.998

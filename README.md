@@ -658,8 +658,9 @@ Klipper и настройка CAN-хоста»).
 | `scripts/lib/moonraker_conf.py ensure --config <файл>` | идемпотентная каноническая секция `[update_manager vorons_configs]`; `selftest` |
 | `scripts/tmc_calc.py --driver tmc2209\|tmc5160 ...` | расчёт параметров TMC по даташиту мотора: `--write`, `--update-module`, `--wire-profile`, `--json`, `--selftest` |
 | `scripts/tmc_tune.py --profile printers/<id> --run` | подбор `max_velocity`/`max_accel` через `TEST_SPEED`; `--z-test` — подбор `max_z_velocity`/`max_z_accel` через `TEST_SPEED_Z`: `--dry-plan`, `--apply`, `--heat`, `--z-offline-result`, `--selftest` |
-| `scripts/bringup.sh -p <профиль>` | первичная настройка: `deploy → tmc → motion → z-motion → pid-e → pid-b → done`, resume через `--from`, проверка плана `--dry-run` |
+| `scripts/bringup.sh -p <профиль>` | первичная настройка: `deploy → tmc → motion → z-motion → pid-e → pid-b → z-cal → done`, resume через `--from`, проверка плана `--dry-run` |
 | `scripts/lib/bringup_api.py` | клиент Moonraker (stdlib): `info`, `status`, `query`, `gcode`, `store`, `restart`, `wait-ready`, `wait-marker`, `verify-hold` |
+| `scripts/lib/bringup_thermal.py` | ядро `z-cal`: `anchor-step` (`TESTZ`+`ACCEPT`), `harvest` из `save_config_pending_items`, идемпотентный `patch` cfg, `autosave-clear`, фит `coeff`, офлайн-`selftest` |
 
 ### Расчёт TMC: `docs/tmc/` и `scripts/tmc_calc.py`
 
@@ -848,7 +849,7 @@ python3 scripts/tmc_calc.py --update-module \
 
 ### Первичная настройка машины: `scripts/bringup.sh`
 
-Один прогон на новую машину: **deploy → tmc → motion → z-motion → pid-e → pid-b → done**.
+Один прогон на новую машину: **deploy → tmc → motion → z-motion → pid-e → pid-b → z-cal → done**.
 Скрипт оркестрирует существующие инструменты и не дублирует их логику.
 
 ```bash
@@ -867,13 +868,16 @@ cd ~/vorons_configs
 | `z-motion` | `tmc_tune.py --run --apply --z-test --iterations 2`: лестница `max_z_velocity`/`max_z_accel`, на каждого кандидата запись `std.config.local/z_speed_test.cfg`, рестарт, повторное применение TMC, `G28`, выравнивание и `TEST_SPEED_Z`; перекос Z-моторов прерывает серию; требует подтверждения оператора |
 | `pid-e` | `PID_CALIBRATE HEATER=extruder TARGET=250`, разбор `pid_Kp/Ki/Kd` из `gcode_store`, патч `printers/<id>/local/pid.cfg`, deploy + restart, проверка удержания 30 с (±1.5 °C) |
 | `pid-b` | то же для `heater_bed` при 120 °C |
+| `z-cal` | холодный Z0 (шлюз повторяемости хома, `position_endstop -= r0`), таблица eddy на холодном столе, дрейф eddy при 125 °C и `z_thermal_adjust` портала; значения — в `local/{eddy,thermal}.cfg`, autosave-опции вычищаются с бэкапом |
 | `done` | сводка `git diff --stat` и предлагаемое сообщение коммита |
 
 Гейты S0 (без них прогон не стартует): чистый `git status` клона (нужен
 откат), валидный `machine.conf` и свежий `profile.cfg`, зелёный
 `deploy_configs.sh --check`, `std.config.local/uuids.cfg` без `REPLACE_WITH_`,
-`anchors.cfg` без `TODO` для этапов `motion`/`z-motion`; Moonraker: Klipper
-`ready`, печать не идёт, нагреватели < 45 °C.
+`anchors.cfg` без `TODO` для этапов `motion`/`z-motion` (z-cal работает с
+текущими QGL-якорями); Moonraker: Klipper `ready`, печать не идёт,
+нагреватели < 45 °C; для z-cal ещё нужны `eddy`/`eddy_f`, `y_frame` и оба
+local-файла.
 
 Особенности:
 
@@ -916,6 +920,50 @@ python3 scripts/tmc_tune.py --selftest
 python3 scripts/tmc_tune.py --profile printers/v24-350 --z-test --dry-plan
 python3 scripts/tmc_calc.py --selftest
 ```
+
+### Холодный Z0 и тепловые компенсации: `bringup.sh --only z-cal`
+
+Этап `z-cal` — единственный повторяемый способ привязать Z к концевику и снять
+обе температурные компенсации. Порядок фаз не случаен: датум концевика и
+таблица eddy — холодные опоры, поэтому хоминг, QGL и
+`PROBE_EDDY_CURRENT_CALIBRATE` выполняются до включения нагревателей, а
+`[z_thermal_adjust]` запоминает `ref_temperature` на холодной машине.
+
+```bash
+cd ~/vorons_configs
+./scripts/bringup.sh -p v24-350 --only z-cal --dry-run   # только план
+./scripts/bringup.sh -p v24-350 --only z-cal             # стол 125 C, оператор у станка
+```
+
+| Фаза | Что делает | Куда попадает |
+|---|---|---|
+| шлюз | 3 × (`G28` + `PROBE`); разброс > 0.05 мм прерывает прогон | отчёт `~/printer_data/.bringup/<id>.z-cal.log` |
+| холодный Z0 | `G28` → `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE`; `position_endstop -= r0` до `|r0| ≤ 0.05` мм (≤ 3 итерации) | `printers/<id>/printer.cfg` (managed-head) |
+| таблица eddy | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; якорь 0.01 мм от датума, шум < 0.003 мм, вехи до z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
+| дрейф eddy | стол 125 °C, хотэнд 240 °C, `extruder_heating_z: 50`, exhaust fan 1.0; 10 мин плато, затем `TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3`; якорь 0.01 мм на каждом шаге | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
+| портал | fan off, стол 125 °C; 12 проб (`PROBE` + `z_thermal_adjust.temperature`) с шагом 1.5 °C; линейный фит, размах ≥ 15 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` |
+
+Проверки после записи: `compensation_enabled=1`, горячий `PROBE` в ±0.15 мм,
+контроль знака `temp_coeff` по прогреву портала ещё на 8 °C (`PROBE` в
+±0.10 мм; при уходе вдвое коэффициент инвертируется и деплоится заново).
+
+Ключевая деталь: autosave-блок `printer.cfg` разбирается последним, поэтому
+старое значение в нём перекрывает и общий файл, и `local/`. Этап сам удаляет
+ровно нужные опции из `#*# [section]` (с бэкапом
+`printer.cfg.bak-<timestamp>`): `position_endstop`, `calibrate`,
+`calibration_temp`, `drift_calibration*`. `SAVE_CONFIG` не используется.
+
+`[z_thermal_adjust]` объявлен в общем `std.configs/sensors/y-frame/*.cfg` на
+TH0 с `temp_coeff: 0`, чтобы модуль был нейтрален на любой машине; измеренное
+значение — только в `local/thermal.cfg`. Термистор больше не является
+`[temperature_sensor y_frame]` (Klipper не даст занять TH0 дважды), его
+показание доступно как `z_thermal_adjust: temperature`; в `M105` строка `Y`
+поэтому исчезает.
+
+`PRINT_START` профиля v24-350 принимает температуры и греет уже после
+холодного хома и QGL: стартовый скрипт слайсера должен вызывать
+`PRINT_START EXTRUDER=255 BED=100` (без отдельных `M140`/`M104`/`M190`/`M109`
+до макроса), иначе `z_thermal_adjust` возьмёт горячую опору.
 
 ### Прошивка контроллеров
 
@@ -1947,7 +1995,8 @@ first calibration, check the CAN host: `ip -details link show can0` must report
 | `scripts/lib/moonraker_conf.py ensure --config <file>` | idempotent canonical `[update_manager vorons_configs]` entry; `selftest` |
 | `scripts/tmc_calc.py --driver tmc2209\|tmc5160 ...` | TMC settings from a motor datasheet: `--write`, `--update-module`, `--wire-profile`, `--json`, `--selftest` |
 | `scripts/tmc_tune.py --profile printers/<id> --run` | finds `max_velocity`/`max_accel` with `TEST_SPEED`; `--z-test` finds `max_z_velocity`/`max_z_accel` with `TEST_SPEED_Z`: `--dry-plan`, `--apply`, `--heat`, `--z-offline-result`, `--selftest` |
-| `scripts/bringup.sh -p <profile>` | first-run setup: `deploy → tmc → motion → z-motion → pid-e → pid-b → done`, resume with `--from`, plan with `--dry-run` |
+| `scripts/bringup.sh -p <profile>` | first-run setup: `deploy → tmc → motion → z-motion → pid-e → pid-b → z-cal → done`, resume with `--from`, plan with `--dry-run` |
+| `scripts/lib/bringup_thermal.py` | `z-cal` core: `anchor-step` (`TESTZ`+`ACCEPT`), `harvest` from `save_config_pending_items`, idempotent cfg `patch`, `autosave-clear`, `coeff` fit, offline `selftest` |
 | `scripts/lib/bringup_api.py` | stdlib Moonraker client: `info`, `status`, `query`, `gcode`, `store`, `restart`, `wait-ready`, `wait-marker`, `verify-hold` |
 
 ### TMC settings: `docs/tmc/` and `scripts/tmc_calc.py`
@@ -2147,7 +2196,7 @@ calculation reports `HystStart > 20` (TBL is already 0): that follows from
 
 ### Machine commissioning: `scripts/bringup.sh`
 
-One run per new machine: **deploy → tmc → motion → z-motion → pid-e → pid-b → done**.
+One run per new machine: **deploy → tmc → motion → z-motion → pid-e → pid-b → z-cal → done**.
 The script orchestrates the existing tools and does not duplicate their logic.
 
 ```bash
@@ -2166,13 +2215,15 @@ cd ~/vorons_configs
 | `z-motion` | `tmc_tune.py --run --apply --z-test --iterations 2`: `max_z_velocity`/`max_z_accel` ladder; per candidate it writes `std.config.local/z_speed_test.cfg`, restarts, re-applies the TMC settings, homes, levels the gantry and runs `TEST_SPEED_Z`; a Z skew aborts the series; needs operator confirmation |
 | `pid-e` | `PID_CALIBRATE HEATER=extruder TARGET=250`, parse `pid_Kp/Ki/Kd` from `gcode_store`, patch `printers/<id>/local/pid.cfg`, deploy + restart, verify 30 s of hold (±1.5 °C) |
 | `pid-b` | same for `heater_bed` at 120 °C |
+| `z-cal` | cold Z0 (homing-repeatability gate, `position_endstop -= r0`), the eddy table on a cold bed, eddy drift at 125 °C and the portal `z_thermal_adjust`; values go to `local/{eddy,thermal}.cfg`, autosave options are stripped with a backup |
 | `done` | `git diff --stat` summary and a suggested commit message |
 
 S0 gates (a run does not start without them): clean `git status` of the clone
 (the rollback target), valid `machine.conf` and a fresh `profile.cfg`, green
 `deploy_configs.sh --check`, `std.config.local/uuids.cfg` without
-`REPLACE_WITH_`, `anchors.cfg` without `TODO` for the `motion`/`z-motion` stages; Moonraker:
-Klipper `ready`, no active print, heaters < 45 °C.
+`REPLACE_WITH_`, `anchors.cfg` without `TODO` for the `motion`/`z-motion` stages (z-cal uses
+the current QGL anchors); Moonraker: Klipper `ready`, no active print, heaters
+< 45 °C; z-cal also needs `eddy`/`eddy_f`, `y_frame` and both local files.
 
 Notes:
 
@@ -2215,6 +2266,51 @@ python3 scripts/tmc_tune.py --selftest
 python3 scripts/tmc_tune.py --profile printers/v24-350 --z-test --dry-plan
 python3 scripts/tmc_calc.py --selftest
 ```
+
+### Cold Z0 and thermal compensation: `bringup.sh --only z-cal`
+
+The `z-cal` stage is the repeatable way to tie Z to the endstop and take both
+thermal compensations. The phase order is deliberate: the endstop datum and the
+eddy table are cold references, so homing, QGL and
+`PROBE_EDDY_CURRENT_CALIBRATE` run before any heater is on, and
+`[z_thermal_adjust]` captures `ref_temperature` on a cold machine.
+
+```bash
+cd ~/vorons_configs
+./scripts/bringup.sh -p v24-350 --only z-cal --dry-run   # plan only
+./scripts/bringup.sh -p v24-350 --only z-cal             # 125 C bed, operator present
+```
+
+| Phase | What it does | Where it lands |
+|---|---|---|
+| gate | 3 × (`G28` + `PROBE`); a spread above 0.05 mm aborts | report `~/printer_data/.bringup/<id>.z-cal.log` |
+| cold Z0 | `G28` → `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE`; `position_endstop -= r0` until `|r0| ≤ 0.05` mm (≤ 3 iterations) | `printers/<id>/printer.cfg` (managed head) |
+| eddy table | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; 0.01 mm anchor from the datum, noise < 0.003 mm, milestones up to z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
+| eddy drift | bed 125 °C, hotend 240 °C, `extruder_heating_z: 50`, exhaust fan 1.0; 10 min plateau, then `TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3`; 0.01 mm anchor at every step | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
+| portal | fan off, bed 125 °C; 12 samples (`PROBE` + `z_thermal_adjust.temperature`) every 1.5 °C; linear fit, span ≥ 15 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` |
+
+Post-write checks: `compensation_enabled=1`, hot `PROBE` within ±0.15 mm, and a
+sign check that warms the portal by another 8 °C (`PROBE` within ±0.10 mm; if it
+drifts twice as far, the coefficient is inverted and deployed again).
+
+Key detail: the autosave block of `printer.cfg` is parsed last, so an old value
+there shadows both the shared file and `local/`. The stage removes exactly the
+needed options from `#*# [section]` (backup
+`printer.cfg.bak-<timestamp>`): `position_endstop`, `calibrate`,
+`calibration_temp`, `drift_calibration*`. `SAVE_CONFIG` is not used.
+
+`[z_thermal_adjust]` is declared in the shared
+`std.configs/sensors/y-frame/*.cfg` on TH0 with `temp_coeff: 0`, so the module
+is neutral on every machine; the measured value lives only in
+`local/thermal.cfg`. The thermistor is no longer a
+`[temperature_sensor y_frame]` (Klipper cannot register TH0 twice), its reading
+is available as `z_thermal_adjust: temperature`, and the `Y` entry disappears
+from `M105`.
+
+The v24-350 `PRINT_START` accepts temperatures and heats only after the cold
+home and QGL: the slicer start script must call
+`PRINT_START EXTRUDER=255 BED=100` (no separate `M140`/`M104`/`M190`/`M109`
+before the macro), otherwise `z_thermal_adjust` captures a hot reference.
 
 ### Flashing controllers
 
