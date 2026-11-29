@@ -668,13 +668,15 @@ if abs(mean) > 0.05:
   zcal_note "home_gate mean=$mean spread=$spread"
 }
 
-zcal_cold_zero() {
-  local iteration r0 endstop new
-  step "z-cal 1: холодный Z0 (G28 -> QGL -> G28 Z -> PROBE)"
+zcal_measure_datum() {
   api --timeout 900 gcode "G28" >/dev/null
-  api --timeout 1800 gcode "QUAD_GANTRY_LEVEL" >/dev/null
   api --timeout 900 gcode "G28 Z" >/dev/null
-  r0="$(probe_z)"
+  probe_z
+}
+
+zcal_fix_datum() {
+  local iteration r0 endstop new
+  r0="$(zcal_measure_datum)"
   zcal_note "cold_zero_initial=$r0"
   for iteration in 1 2 3; do
     if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.05 else 1)' "$r0"; then
@@ -690,13 +692,37 @@ zcal_cold_zero() {
       "position_endstop=$new"
     zcal_clear_autosave stepper_z position_endstop
     zcal_deploy_restart
-    api --timeout 900 gcode "G28 Z" >/dev/null
-    r0="$(probe_z)"
+    r0="$(zcal_measure_datum)"
     zcal_note "cold_zero_iter_$iteration=$r0"
   done
   "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.05 else 1)' "$r0" \
     || die "Z0 не сошёлся: PROBE=$r0 > 0.05 мм после 3 итераций"
   ok "Z0: PROBE=$r0 мм"
+}
+
+zcal_cold_zero() {
+  local r0
+  step "z-cal 1: холодный Z0 (датум концевика, затем QGL и повторный PROBE)"
+  # QGL's fine pass refuses a bed surface outside +/-0.5 mm, so the datum is
+  # corrected BEFORE the first QGL; the levelling then runs in a valid frame
+  # and the final PROBE verifies that QGL did not move the datum.
+  zcal_fix_datum
+  api --timeout 900 gcode "G28" >/dev/null
+  api --timeout 1800 gcode "QUAD_GANTRY_LEVEL" >/dev/null
+  api --timeout 900 gcode "G28 Z" >/dev/null
+  r0="$(probe_z)"
+  zcal_note "after_qgl=$r0"
+  if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.05 else 1)' "$r0"; then
+    warn "QGL сдвинул датум: PROBE=$r0; повторяю коррекцию position_endstop"
+    zcal_fix_datum
+    api --timeout 900 gcode "G28" >/dev/null
+    api --timeout 1800 gcode "QUAD_GANTRY_LEVEL" >/dev/null
+    api --timeout 900 gcode "G28 Z" >/dev/null
+    r0="$(probe_z)"
+  fi
+  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if abs(float(sys.argv[1])) <= 0.05 else 1)' "$r0" \
+    || die "Z0 после QGL: PROBE=$r0 > 0.05 мм"
+  ok "Z0 после QGL: PROBE=$r0 мм"
 }
 
 zcal_eddy_table() {
@@ -801,7 +827,10 @@ zcal_eddy_drift() {
   done
   current="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
   zcal_note "drift_target=$target start_temp=$current"
-  api --timeout 60 gcode "TEMPERATURE_PROBE_CALIBRATE PROBE=$ZCAL_EDDY TARGET=$target STEP=3 MANUAL_METHOD=manual" >/dev/null
+  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) - 7.5 else 1)' \
+    "$current" "$target" \
+    || die "датчик не остыл до TARGET-7.5 C (текущий $current, цель $target): калибровка невозможна"
+  api --timeout 1800 gcode "TEMPERATURE_PROBE_CALIBRATE PROBE=$ZCAL_EDDY TARGET=$target STEP=3 MANUAL_METHOD=manual" >/dev/null
   zcal_anchor_until_done 7200
   zcal_harvest "$ZCAL_TEMP_SECTION" drift_calibration,drift_calibration_min_temp \
     "$TMP_DIR/drift.json"
@@ -835,6 +864,7 @@ zcal_portal_samples() {
   api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
   api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
   api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
+  api --timeout 900 gcode "G28" >/dev/null
   api --timeout 120 gcode "G1 Z5 F600" >/dev/null
   api --timeout 900 gcode "G28 Z" >/dev/null
   t="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"
@@ -871,6 +901,12 @@ zcal_portal_samples() {
 zcal_portal() {
   local fit coeff span delta_t
   zcal_portal_samples
+  if [[ ! -s "$ZCAL_SAMPLES_FILE" ]] \
+      || ! "$PYTHON_BIN" -c 'import json,sys; sys.exit(0 if len(json.load(open(sys.argv[1]))) >= 2 else 1)' \
+          "$ZCAL_SAMPLES_FILE"; then
+    warn "меньше двух проб портала: temp_coeff не записан"
+    return 0
+  fi
   fit="$(thermal coeff --samples "$ZCAL_SAMPLES_FILE")"
   eval "$fit"
   span="$span_mm"
@@ -901,7 +937,8 @@ stage_z_cal() {
     cat <<EOF
 plan: SET_IDLE_TIMEOUT 7200; оператор подтверждает: филамент выгружен, стол холодный, сопло чистое
 plan: шлюз 3 x (G28 + PROBE), разброс <= 0.05 мм
-plan: G28 -> QUAD_GANTRY_LEVEL -> G28 Z -> PROBE; position_endstop -= r0 до |r0| <= 0.05 (<=3 итерации)
+plan: G28 -> G28 Z -> PROBE; position_endstop -= r0 до |r0| <= 0.05 (<=3 итерации, до QGL)
+plan: затем QUAD_GANTRY_LEVEL (fine pass в окне ±0.5) -> G28 Z -> PROBE
 plan: PROBE_EDDY_CURRENT_CALIBRATE CHIP=$ZCAL_EDDY MANUAL_METHOD=manual; anchor-step -> ACCEPT на Z=$ZCAL_ANCHOR_Z
 plan: harvest calibrate + calibration_temp -> printers/$PROFILE/local/eddy.cfg, autosave-clear, deploy, G28 + PROBE
 plan: calibration_bed_temp=$ZCAL_BED, calibration_extruder_temp=$ZCAL_EXTRUDER, heating_z=50, max_validation_temp=80
@@ -951,6 +988,7 @@ EOF
   api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
   api --timeout 15 gcode "M140 S$ZCAL_BED" >/dev/null
   api --timeout 1800 gcode "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=$((ZCAL_BED - 1))" >/dev/null
+  api --timeout 900 gcode "G28" >/dev/null
   api --timeout 900 gcode "G28 Z" >/dev/null
   local t0 r0 t1 r1 delta_t
   t0="$(api query z_thermal_adjust | jget z_thermal_adjust.temperature)"

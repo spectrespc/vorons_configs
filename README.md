@@ -938,7 +938,7 @@ cd ~/vorons_configs
 | Фаза | Что делает | Куда попадает |
 |---|---|---|
 | шлюз | 3 × (`G28` + `PROBE`); разброс > 0.05 мм прерывает прогон | отчёт `~/printer_data/.bringup/<id>.z-cal.log` |
-| холодный Z0 | `G28` → `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE`; `position_endstop -= r0` до `|r0| ≤ 0.05` мм (≤ 3 итерации) | `printers/<id>/printer.cfg` (managed-head) |
+| холодный Z0 | `G28` → `G28 Z` → `PROBE`; `position_endstop -= r0` до `|r0| ≤ 0.05` мм (≤ 3 итерации), затем `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE` (fine pass QGL требует датум в ±0.5) | `printers/<id>/printer.cfg` (managed-head) |
 | таблица eddy | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; якорь 0.01 мм от датума, шум < 0.003 мм, вехи до z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
 | дрейф eddy | стол 125 °C, хотэнд 240 °C, `extruder_heating_z: 50`, exhaust fan 1.0; 10 мин плато, затем `TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3`; якорь 0.01 мм на каждом шаге | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
 | портал | fan off, стол 125 °C; 12 проб (`PROBE` + `z_thermal_adjust.temperature`) с шагом 1.5 °C; линейный фит, размах ≥ 15 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` |
@@ -2284,7 +2284,7 @@ cd ~/vorons_configs
 | Phase | What it does | Where it lands |
 |---|---|---|
 | gate | 3 × (`G28` + `PROBE`); a spread above 0.05 mm aborts | report `~/printer_data/.bringup/<id>.z-cal.log` |
-| cold Z0 | `G28` → `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE`; `position_endstop -= r0` until `|r0| ≤ 0.05` mm (≤ 3 iterations) | `printers/<id>/printer.cfg` (managed head) |
+| cold Z0 | `G28` → `G28 Z` → `PROBE`; `position_endstop -= r0` until `|r0| ≤ 0.05` mm (≤ 3 iterations), then `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE` (QGL's fine pass needs a datum within ±0.5) | `printers/<id>/printer.cfg` (managed head) |
 | eddy table | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; 0.01 mm anchor from the datum, noise < 0.003 mm, milestones up to z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
 | eddy drift | bed 125 °C, hotend 240 °C, `extruder_heating_z: 50`, exhaust fan 1.0; 10 min plateau, then `TEMPERATURE_PROBE_CALIBRATE TARGET=T_max-3 STEP=3`; 0.01 mm anchor at every step | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
 | portal | fan off, bed 125 °C; 12 samples (`PROBE` + `z_thermal_adjust.temperature`) every 1.5 °C; linear fit, span ≥ 15 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` |
