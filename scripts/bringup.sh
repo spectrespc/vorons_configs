@@ -529,6 +529,10 @@ zcal_note() {
 
 zcal_finally() {
   (( ZCAL_ACTIVE )) || return 0
+  if [[ -n "${ZCAL_HEARTBEAT:-}" ]]; then
+    kill "$ZCAL_HEARTBEAT" 2>/dev/null || true
+    ZCAL_HEARTBEAT=""
+  fi
   api --timeout 20 gcode "TURN_OFF_HEATERS" >/dev/null 2>&1 || true
   api --timeout 15 gcode "M107" >/dev/null 2>&1 || true
   api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null 2>&1 || true
@@ -849,30 +853,41 @@ zcal_eddy_drift() {
   zcal_measure_plateau
   tmax="$ZCAL_PLATEAU"
   target="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - 3.0))' "$tmax")"
-  # The calibration steps upward from the current probe temperature; cool the
-  # hotend until at least four 3 C steps fit below TARGET.
+  # The probe cannot drop below the plateau with the bed still at 125 C: the
+  # hot bed keeps it near T_max.  Cool BOTH heaters first (the bed to
+  # ZCAL_COOL_BED); the calibration then heats the extruder and switches the
+  # bed to calibration_bed_temp after the first sample, which gives the curve
+  # its upward span.  STEP shrinks when the remaining span is short, and
+  # Klipper needs at least three samples.
   api --timeout 15 gcode "M104 S0" >/dev/null
-  deadline=$((SECONDS + 900))
+  api --timeout 15 gcode "M140 S${ZCAL_COOL_BED:-60}" >/dev/null
+  deadline=$((SECONDS + 1800))
   while (( SECONDS < deadline )); do
     current="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
-    if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) - 12.0 else 1)' \
+    if "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) - 15.0 else 1)' \
         "$current" "$tmax"; then
       break
     fi
     sleep 15
   done
   current="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
-  zcal_note "drift_target=$target start_temp=$current"
-  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) - 7.5 else 1)' \
-    "$current" "$target" \
-    || die "датчик не остыл до TARGET-7.5 C (текущий $current, цель $target): калибровка невозможна"
-  api --timeout 1800 gcode "TEMPERATURE_PROBE_CALIBRATE PROBE=$ZCAL_EDDY TARGET=$target STEP=3 MANUAL_METHOD=manual" >/dev/null
+  local gap step
+  gap="$("$PYTHON_BIN" -c 'import sys; print("%.2f" % (float(sys.argv[1]) - float(sys.argv[2])))' \
+    "$target" "$current")"
+  step="$("$PYTHON_BIN" -c 'import sys
+gap = float(sys.argv[1])
+print(3 if gap >= 10.5 else 2 if gap >= 6.5 else 1)' "$gap")"
+  zcal_note "drift_target=$target start_temp=$current gap=$gap step=$step"
+  "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[2]) - float(sys.argv[1]) >= 2.5 * float(sys.argv[3]) else 1)' \
+    "$current" "$target" "$step" \
+    || die "датчик не остыл: TARGET=$target, текущий $current, шаг $step — меньше 3 проб; нужно охладить сильнее"
+  api --timeout 1800 gcode "TEMPERATURE_PROBE_CALIBRATE PROBE=$ZCAL_EDDY TARGET=$target STEP=$step MANUAL_METHOD=manual" >/dev/null
   zcal_anchor_until_done 7200
   zcal_harvest "$ZCAL_TEMP_SECTION" drift_calibration,drift_calibration_min_temp \
     "$TMP_DIR/drift.json"
   thermal patch --file "$PROFILE_DIR/local/eddy.cfg" --section "$ZCAL_TEMP_SECTION" \
     --from-json "$TMP_DIR/drift.json" \
-    --comment "# captured {date} by bringup.sh z-cal: TEMPERATURE_PROBE_CALIBRATE, bed ${ZCAL_BED} C, target ${target} C, fan on" \
+    --comment "# captured {date} by bringup.sh z-cal: TEMPERATURE_PROBE_CALIBRATE, bed ${ZCAL_BED} C, target ${target} C, step ${step} C, start ${current} C, fan on" \
     | sed -n 's/^changed=/  changed=/p'
   zcal_clear_autosave "$ZCAL_TEMP_SECTION" drift_calibration drift_calibration_min_temp
   zcal_deploy_restart
@@ -999,6 +1014,14 @@ EOF
   fi
   ZCAL_ACTIVE=1
   mkdir -p -- "$STATE_DIR"
+  # The stage can idle for tens of minutes inside one synchronous G-code call
+  # (QGL, a drift sample).  The heartbeat keeps a supervising SSH session alive
+  # and makes an abrupt death visible in the log.
+  ( while :; do sleep 30; printf 'z-cal heartbeat %s\n' "$(date -u +%H:%M:%S)"; done ) &
+  ZCAL_HEARTBEAT=$!
+  trap 'zcal_finally; exit 129' HUP
+  trap 'zcal_finally; exit 143' TERM
+  trap 'zcal_finally; exit 130' INT
   zcal_note "z-cal start profile=$PROFILE repo=$(git -C "$REPO" rev-parse --short HEAD)"
   api --timeout 15 gcode "SET_IDLE_TIMEOUT TIMEOUT=7200" >/dev/null
   api --timeout 15 gcode "M104 S0" >/dev/null
@@ -1007,10 +1030,10 @@ EOF
   api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
   zcal_recover_probe
   zcal_gate_repeatability
-  zcal_cold_zero
-  zcal_eddy_table
-  zcal_eddy_drift
-  zcal_portal
+  [[ "${ZCAL_SKIP_COLD:-0}" == "1" ]] || zcal_cold_zero
+  [[ "${ZCAL_SKIP_TABLE:-0}" == "1" ]] || zcal_eddy_table
+  [[ "${ZCAL_SKIP_DRIFT:-0}" == "1" ]] || zcal_eddy_drift
+  [[ "${ZCAL_SKIP_PORTAL:-0}" == "1" ]] || zcal_portal
   # Closed-loop sign check: after the restart the module holds the current
   # temperature as reference, so a further warm-up must not move the probe.
   if (( ! ZCAL_COEFF_WRITTEN )); then
