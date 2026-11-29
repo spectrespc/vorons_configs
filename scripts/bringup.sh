@@ -571,7 +571,7 @@ print("spread=%.4f" % (max(values) - min(values)))
 }
 
 zcal_anchor_step() {
-  thermal anchor-step --url "$URL" --target-z "$ZCAL_ANCHOR_Z"
+  thermal anchor-step --url "$URL" --target-z "$ZCAL_ANCHOR_Z" --accept-timeout 1800
 }
 
 zcal_anchor_once() {

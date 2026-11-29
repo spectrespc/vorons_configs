@@ -362,8 +362,15 @@ def fit_linear(samples: list[list[float]]) -> dict:
 # --- Moonraker anchor step -------------------------------------------------
 
 
-def anchor_step(api: Moonraker, target_z: float) -> int:
-    """One TESTZ+ACCEPT step of an active manual probe; 3 means wait."""
+def anchor_step(api: Moonraker, target_z: float,
+                accept_timeout: float = 900.0) -> int:
+    """One TESTZ+ACCEPT step of an active manual probe; 3 means wait.
+
+    ``ACCEPT`` runs the whole follow-up synchronously: for the eddy table the
+    101-point capture, for the temperature probe one 9-height sample.  The
+    default HTTP timeout is far too short, so the caller passes a calibration
+    budget (``accept_timeout``) instead of losing the result to a timeout.
+    """
     status = api.query(["manual_probe"]).get("manual_probe", {}) or {}
     if not status.get("is_active"):
         print("manual_probe=inactive")
@@ -376,8 +383,8 @@ def anchor_step(api: Moonraker, target_z: float) -> int:
     delta = anchor_delta(position, target_z)
     cursor = api.cursor()
     if abs(delta) > 5e-4:
-        api.gcode("TESTZ Z=%.4f" % delta)
-    api.gcode("ACCEPT")
+        api.gcode("TESTZ Z=%.4f" % delta, timeout=60.0)
+    api.gcode("ACCEPT", timeout=accept_timeout)
     entries, _ = api.store_since(cursor)
     for item in entries:
         message = str(item.get("message", ""))
@@ -417,6 +424,8 @@ def build_parser() -> argparse.ArgumentParser:
     anchor = sub.add_parser("anchor-step", help="TESTZ+ACCEPT один шаг")
     anchor.add_argument("--target-z", type=float, required=True,
                         help="абсолютная Z якоря, мм")
+    anchor.add_argument("--accept-timeout", type=float, default=900.0,
+                        help="бюджет ACCEPT: захват таблицы/пробы, с")
     anchor.add_argument("--url", default=argparse.SUPPRESS)
     anchor.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
 
@@ -572,7 +581,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "anchor-step":
         api = Moonraker(args.url, args.timeout)
         try:
-            return anchor_step(api, args.target_z)
+            return anchor_step(api, args.target_z, args.accept_timeout)
         except MoonrakerError as exc:
             print("ERROR: %s" % exc, file=sys.stderr)
             return 2
