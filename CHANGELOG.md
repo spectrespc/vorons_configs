@@ -247,6 +247,36 @@ Every entry is provided in Russian and English.
 
 ### Changed / Изменено
 
+- **RU:** Профиль voron-t (Trident 150, Manta M5P на STM32G0 64 МГц,
+  X/Y-моторы 0.9° со шкивами 32 мм) переведён на **32 микрошага** и Z-ток
+  **0.6 A** через `printers/voron-t/machine-extras.cfg`. Флотские дефолты на
+  этой плате неприменимы: 64 микрошага — это 800 шагов/мм, и `Z_TILT_ADJUST`
+  на 600 мм/с (480 кГц на мотор) роняет MCU с
+  `Rescheduled timer in the past`; при 32 микрошагах это 400 шагов/мм и
+  240 кГц, что всё ещё мельче стенда v24-350 при 64 (320 шагов/мм).
+  Каталожные 1.2021 A на Z-драйверах M5P дают `otpw` на `stepper_z` и
+  `uv_cp=1` на `stepper_z1` (в логах до деплоя таких событий не было),
+  поэтому Z возвращён на прежние 0.6 A, а X/Y остаются на 1.1879 A.
+  Лестница `tmc_tune.py` на 32 микрошагах: 750/8500 стабильна в двух сериях
+  (Δ −48/−58 счётчиков, одинаково на 750 и 938 — сдвиг ре-хоминга),
+  938/10625 в 1 из 2 серий потерял ≈497 полных шагов по Y, 1172/13281
+  роняет MCU по частоте шагов. `[printer]` не поднят: остаётся 750/8500,
+  монотонно пройденной клетки выше нет.
+  **EN:** The voron-t profile (Trident 150, Manta M5P on an STM32G0 at
+  64 MHz, 0.9 deg X/Y motors with 32 mm pulleys) now runs **32 microsteps**
+  and a **0.6 A** Z current via `printers/voron-t/machine-extras.cfg`. The
+  fleet defaults do not apply on this board: 64 microsteps is 800 steps/mm
+  and `Z_TILT_ADJUST` at 600 mm/s (480 kHz per motor) shuts the MCU down with
+  `Rescheduled timer in the past`; 32 microsteps is 400 steps/mm and 240 kHz,
+  still finer than the v24-350 bench at 64 (320 steps/mm). The catalogue
+  1.2021 A on the M5P Z drivers produces `otpw` on `stepper_z` and `uv_cp=1`
+  on `stepper_z1` (no such events before the deploy), so Z is back at the
+  previous 0.6 A while X/Y stay at 1.1879 A. The `tmc_tune.py` ladder at 32
+  microsteps: 750/8500 is stable across two series (Δ −48/−58 counts, the
+  same at 750 and 938 — re-homing drift), 938/10625 lost ≈497 full steps on Y
+  in one of two series, and 1172/13281 shuts the MCU down on the step rate.
+  `[printer]` is not raised: it stays 750/8500, with no monotonic cell above.
+
 - **RU:** Таблица eddy и `calibration_temp` стенда v24-350 убраны из общего
   `std.configs/sht36-v3.eddy-f.cfg` и перенесены в
   `printers/v24-350/local/eddy.cfg` вместе с условиями
