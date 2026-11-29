@@ -222,6 +222,24 @@ def bisect_pair(
     return (round((low_v + high_v) / 2), round((low_a + high_a) / 2))
 
 
+def toolhead_z_max(toolhead: dict) -> float:
+    """Z maximum from the live toolhead status.
+
+    Moonraker reports ``axis_minimum``/``axis_maximum`` as ``[x, y, z, e]``
+    lists on current Klipper (extra axes included); older builds used a dict
+    keyed by axis name, and the Z branch has to accept both.
+
+    >>> toolhead_z_max({"axis_maximum": {"z": 105}})
+    105.0
+    >>> toolhead_z_max({"axis_maximum": [153.0, 156.0, 105.0, 0]})
+    105.0
+    """
+    values = toolhead["axis_maximum"]
+    if isinstance(values, dict):
+        return float(values["z"])
+    return float(values[2])
+
+
 def z_window(axis_max_z: float, travel: float) -> tuple[float, tuple[float, float]]:
     """Start height of a Z run and its (low, high) window.
 
@@ -932,8 +950,21 @@ def read_printer_section(path: str) -> dict[str, str]:
     return read_section(path, "printer")
 
 
-def geometry_z_max(machine: dict[str, str]) -> float:
-    """``position_max`` of Z from the geometry module of the profile."""
+def geometry_z_max(machine: dict[str, str],
+                   profile_dir: str | None = None) -> float:
+    """``position_max`` of Z from the geometry module and the profile anchors.
+
+    ``std.configs/geometry/<model>-<size>.cfg`` holds the catalog default, but
+    the profile's ``anchors.cfg`` carries the measured travel and is included
+    last in the live config, so it must win here too.
+
+    >>> import tempfile, os as _os
+    >>> folder = tempfile.mkdtemp()
+    >>> _ = open(_os.path.join(folder, "anchors.cfg"), "w").write(
+    ...     "[stepper_z]\\nposition_max: 105\\n")
+    >>> geometry_z_max({"model": "trident", "size": "150"}, folder)
+    105.0
+    """
     model = machine.get("model")
     size = machine.get("size")
     if not model or not size:
@@ -942,6 +973,10 @@ def geometry_z_max(machine: dict[str, str]) -> float:
         REPO_ROOT, "std.configs", "geometry", "%s-%s.cfg" % (model, size)
     )
     values = read_section(path, "stepper_z")
+    if profile_dir:
+        anchors = os.path.join(profile_dir, "anchors.cfg")
+        if os.path.isfile(anchors):
+            values.update(read_section(anchors, "stepper_z"))
     try:
         return float(values["position_max"])
     except (KeyError, ValueError):
@@ -1307,7 +1342,7 @@ def print_z_plan(args: argparse.Namespace, machine: dict[str, str]) -> None:
     context = z_settings(machine)
     settings = context["settings"]
     velocity, accel = effective_z_limits(profile_dir, machine.get("model", "trident"))
-    z_max = geometry_z_max(machine)
+    z_max = geometry_z_max(machine, os.path.abspath(args.profile))
     z0, window = z_window(z_max, args.z_travel)
     if window[0] < args.z_floor - 1e-9:
         raise TuneError(
@@ -1342,7 +1377,7 @@ def run_z(args: argparse.Namespace) -> int:
     if args.z_offline_result:
         velocity, accel = parse_offline_pair(args.z_offline_result)
         best = (velocity, accel)
-        z0, window = z_window(geometry_z_max(machine), args.z_travel)
+        z0, window = z_window(geometry_z_max(machine, profile_dir), args.z_travel)
         log = [{"velocity": velocity, "accel": accel, "deltas": {},
                 "verdict": "pass"}]
         notes = ["офлайн-режим: принтер не опрашивался"]
@@ -1376,8 +1411,8 @@ def run_z(args: argparse.Namespace) -> int:
     microsteps = z_microsteps(config, steppers)
     toolhead = api.query(["toolhead"]).get("toolhead", {})
     try:
-        z_max = float(toolhead["axis_maximum"]["z"])
-    except (KeyError, TypeError, ValueError):
+        z_max = toolhead_z_max(toolhead)
+    except (KeyError, TypeError, ValueError, IndexError):
         raise TuneError("Klipper did not report toolhead.axis_maximum.z")
     z0, window = z_window(z_max, args.z_travel)
     if window[0] < args.z_floor - 1e-9:

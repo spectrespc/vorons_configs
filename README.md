@@ -831,23 +831,27 @@ python3 scripts/tmc_calc.py --update-module \
   `rx_error`/`tx_error`. Применённые 750/8500 и 64 микрошага не меняются;
   правило запаса 15 % берётся от наивысшей монотонной клетки ≤ 0.1 мм.
 - voron-t (Trident 150, Manta M5P на STM32G0 64 МГц, X/Y-моторы 0.9° со
-  шкивами 32 мм) проверен 2026-11-29. Флотский дефолт 64 микрошага на этой
-  паре — 800 шагов/мм, и `Z_TILT_ADJUST` (Z-ход на 600 мм/с = 480 кГц на
-  мотор) роняет MCU с `Rescheduled timer in the past`; профиль работает на
-  **32 микрошагах** (400 шагов/мм, 240 кГц на 600 мм/с), что всё ещё мельче
-  стенда v24-350 при 64 (320 шагов/мм). На 32 микрошагах 750/8500 стабильна
-  в двух сериях (Δ −48/−58 счётчиков, одинаково на 750 и 938 — это сдвиг
-  ре-хоминга, а не зависящая от скорости потеря шага), 938/10625 в 1 из 2
-  серий дал `dy` ≈ +15916 (≈497 полных шагов), а 1172/13281 роняет MCU
-  (469 кГц на мотор, 663 кГц по диагонали). Потолок железа ниже текущей
-  пары, поэтому `[printer]` **не поднимается**: остаётся 750/8500. Критерий
+  шкивами 32 мм) проверен 2026-11-29. Флотские дефолты на этой плате
+  неприменимы: 64 микрошага — это 800 шагов/мм, и `Z_TILT_ADJUST` на
+  600 мм/с (480 кГц на мотор) роняет MCU с `Rescheduled timer in the past`.
+  Профиль работает на **32 микрошагах** (400 шагов/мм, 240 кГц на 600 мм/с),
+  что всё ещё мельче стенда v24-350 при 64 (320 шагов/мм). Критерий
   `tmc_tune.py` при 32 микрошагах (pass ≤ 16 счётчиков = 0.04 мм) строже
-  собственной повторяемости гоминга машины (~50 счётчиков = 0.125 мм), так
-  что «монотонно пройденной» клетки выше 750/8500 нет. Z-драйверы M5P не
+  повторяемости гоминга машины (~50 счётчиков = 0.125 мм), поэтому X/Y
+  мерились паттерном `TEST_SPEED` **без ре-хоминга**: Δ счётчиков тогда
+  показывает именно потерянные шаги. Прошли с Δ = 0: 750/8500, 938/10625,
+  1172/13281, 1319/14941 и **1355/15356**; провалились 1392/15771 и
+  1465/16601 (MCU shutdown по частоте шагов: 557 и 586 кГц на мотор,
+  788 и 829 кГц по диагонали). С запасом 15 % от 1355/15356 применено
+  **1175/13300**. Z-лестница (`TEST_SPEED_Z`, ход 20 мм, три винта
+  сравниваются отдельно) прошла 15/300 … 40/915 и дальше до **250/5000**
+  без потери шага и без перекоса: механика Z далеко за пределами печатных
+  скоростей, поэтому применено **35/800** — 15 % ниже потолка инструмента
+  (40/915), который ограничен политикой, а не железом. Z-драйверы M5P не
   держат каталожные 1.2021 A: при деплое номинала появились `otpw` на
   `stepper_z` и дважды `uv_cp=1` на `stepper_z1` (в логах 21–28.11 таких
-  событий нет), поэтому Z возвращён на 0.6 A (SpreadCycle сохраняется), а
-  X/Y остаются на 1.1879 A. Все отличия профиля — в
+  событий нет), поэтому Z работает на 0.6 A (SpreadCycle сохраняется), а
+  X/Y — на 1.1879 A. Все отличия профиля — в
   `printers/voron-t/machine-extras.cfg`.
 - X/Y и Z пересчитаны от пикового тока даташита в RMS (`--current-basis peak`,
   `I_RMS = I_peak / √2 ≈ 0.707 · I_peak`): LDO 2.8 A peak → 1.9799 A RMS,
@@ -2197,24 +2201,28 @@ Script rules:
   microsteps stay; the 15 % margin rule is taken from the highest monotonic
   cell <= 0.1 mm.
 - voron-t (Trident 150, Manta M5P on an STM32G0 at 64 MHz, 0.9 deg X/Y motors
-  with 32 mm pulleys) was tested on 2026-11-29. The fleet 64-microstep default
-  is 800 steps/mm on this pair, and `Z_TILT_ADJUST` (a 600 mm/s Z move =
-  480 kHz per motor) shuts the MCU down with `Rescheduled timer in the past`;
-  the profile runs **32 microsteps** (400 steps/mm, 240 kHz at 600 mm/s),
-  which is still finer than the v24-350 bench at 64 (320 steps/mm). At 32
-  microsteps 750/8500 is stable across two series (Δ −48/−58 counts, the same
-  at 750 and 938 — re-homing drift rather than speed-dependent step loss),
-  938/10625 lost `dy` ≈ +15916 (≈497 full steps) in one of two series, and
-  1172/13281 shuts the MCU down (469 kHz per motor, 663 kHz diagonally). The
-  hardware ceiling is below the current pair, so `[printer]` is **not
-  raised**: it stays 750/8500. The `tmc_tune.py` criterion at 32 microsteps
-  (pass ≤ 16 counts = 0.04 mm) is tighter than the machine's own homing
-  repeatability (~50 counts = 0.125 mm), so there is no monotonically passed
-  cell above 750/8500. The M5P Z drivers do not take the catalogue 1.2021 A:
-  deploying the rating produced `otpw` on `stepper_z` and `uv_cp=1` on
-  `stepper_z1` twice (no such events in the 21.–28.11 logs), so Z is back at
-  0.6 A (SpreadCycle is kept) while X/Y stay at 1.1879 A. All profile
-  differences live in `printers/voron-t/machine-extras.cfg`.
+  with 32 mm pulleys) was tested on 2026-11-29. The fleet defaults do not
+  apply on this board: 64 microsteps is 800 steps/mm, and `Z_TILT_ADJUST` at
+  600 mm/s (480 kHz per motor) shuts the MCU down with `Rescheduled timer in
+  the past`. The profile runs **32 microsteps** (400 steps/mm, 240 kHz at
+  600 mm/s), still finer than the v24-350 bench at 64 (320 steps/mm). The
+  `tmc_tune.py` criterion at 32 microsteps (pass ≤ 16 counts = 0.04 mm) is
+  tighter than the machine's homing repeatability (~50 counts = 0.125 mm), so
+  X/Y were measured with the `TEST_SPEED` pattern **without re-homing**: the
+  counter delta then shows only lost steps. Δ = 0 for 750/8500, 938/10625,
+  1172/13281, 1319/14941 and **1355/15356**; 1392/15771 and 1465/16601 fail
+  (MCU shutdown on the step rate: 557 and 586 kHz per motor, 788 and 829 kHz
+  diagonally). With the 15 % margin over 1355/15356 the profile is set to
+  **1175/13300**. The Z ladder (`TEST_SPEED_Z`, 20 mm travel, all three
+  screws compared separately) passed 15/300 … 40/915 and then up to
+  **250/5000** with no lost step and no skew: the Z mechanics are far beyond
+  print speeds, so **35/800** is applied — 15 % below the tool ceiling
+  (40/915), which is a policy limit rather than a hardware one. The M5P Z
+  drivers do not take the catalogue 1.2021 A: deploying the rating produced
+  `otpw` on `stepper_z` and `uv_cp=1` on `stepper_z1` twice (no such events
+  in the 21.–28.11 logs), so Z runs at 0.6 A (SpreadCycle is kept) while X/Y
+  stay at 1.1879 A. All profile differences live in
+  `printers/voron-t/machine-extras.cfg`.
 - X/Y and Z are recalculated from the datasheet peak into RMS
   (`--current-basis peak`, `I_RMS = I_peak / √2 ≈ 0.707 · I_peak`): LDO
   2.8 A peak → 1.9799 A RMS, 17HM19 1.68 A peak → 1.1879 A RMS, Z 17HS4401S

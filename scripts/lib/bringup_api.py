@@ -225,15 +225,21 @@ class Moonraker:
 
     def wait_ready(self, timeout: float = 60.0, poll: float = 1.0) -> None:
         deadline = time.time() + timeout
+        last_error: MoonrakerError | None = None
         while True:
             try:
                 state = self.klipper_state()
+                last_error = None
             except MoonrakerError as exc:
                 # A restart makes Moonraker answer 503 "Klippy Host not
-                # connected" until Klipper is back: startup, not failure.
-                if "HTTP 503" not in str(exc):
+                # connected" until Klipper is back, and while it re-subscribes
+                # the socket itself can time out.  Both are startup, not
+                # failure; a real problem still ends at the deadline below.
+                text = str(exc)
+                if "HTTP 503" not in text and "cannot reach" not in text:
                     raise
                 state = "startup"
+                last_error = exc
             if state == "ready":
                 return
             if state in ("shutdown", "error"):
@@ -243,6 +249,11 @@ class Moonraker:
                     % (state, info.get("state_message", "no message"))
                 )
             if time.time() >= deadline:
+                if last_error is not None:
+                    raise MoonrakerError(
+                        "Klipper did not become ready in %.0f s (%s)"
+                        % (timeout, last_error)
+                    )
                 raise MoonrakerError(
                     "Klipper did not become ready in %.0f s (state=%s)" % (timeout, state)
                 )
