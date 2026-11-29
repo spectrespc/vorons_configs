@@ -548,7 +548,7 @@ for line in open(path, encoding="utf-8"):
     if stripped.startswith("[") and stripped.endswith("]"):
         current = stripped[1:-1].strip()
     elif current == section and not stripped.startswith("#"):
-        match = re.match(r"%s\\s*[:=]\\s*(\\S+)" % re.escape(option), stripped)
+        match = re.match(r"%s\s*[:=]\s*(\S+)" % re.escape(option), stripped)
         if match:
             print(match.group(1))
             break
