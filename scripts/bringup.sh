@@ -295,9 +295,10 @@ stage_preflight() {
   fi
 
   if (( DRY_RUN )); then
-    echo "dry-run: Moonraker не опрашивается (Klipper ready/idle/нагреватели <45 C)"
+    echo "dry-run: Moonraker не опрашивается (Klipper ready/idle/нагреватели <${BRINGUP_MAX_TEMP:-45} C)"
   else
-    if ! api preflight --max-temp 45 > "$TMP_DIR/preflight.txt" 2>"$TMP_DIR/preflight.err"; then
+    if ! api preflight --max-temp "${BRINGUP_MAX_TEMP:-45}" \
+        > "$TMP_DIR/preflight.txt" 2>"$TMP_DIR/preflight.err"; then
       gate_fail "Moonraker/Klipper: $(tr '\n' ' ' < "$TMP_DIR/preflight.err")"
     else
       sed -n 's/^\(klipper_state\|print_state\|extruder\|heater_bed\)=/\1=/p' \
