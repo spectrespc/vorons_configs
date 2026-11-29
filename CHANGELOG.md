@@ -249,7 +249,7 @@ Every entry is provided in Russian and English.
 
 - **RU:** Профиль voron-t (Trident 150, Manta M5P на STM32G0 64 МГц,
   X/Y-моторы 0.9° со шкивами 32 мм) переведён на **32 микрошага** и Z-ток
-  **0.6 A**, а `[printer]` поднят до **1175/13300** для X/Y и **35/800** для
+  **0.6 A**, а `[printer]` поднят до **1300/14800** для X/Y и **60/1500** для
   Z (`printers/voron-t/machine-extras.cfg`). Флотские дефолты на этой плате
   неприменимы: 64 микрошага — это 800 шагов/мм, и `Z_TILT_ADJUST` на
   600 мм/с (480 кГц на мотор) роняет MCU с `Rescheduled timer in the past`;
@@ -258,15 +258,15 @@ Every entry is provided in Russian and English.
   ре-хоминга (критерий инструмента строже повторяемости гоминга): Δ = 0 на
   750/8500, 938/10625, 1172/13281, 1319/14941 и 1355/15356; 1392/15771 и
   1465/16601 роняют MCU по частоте шагов (557–586 кГц на мотор). Z-лестница
-  `TEST_SPEED_Z` прошла 15/300 … 250/5000 без потери шага и перекоса, так что
-  Z ограничен политикой инструмента (40/915), а не железом. Каталожные
+  `TEST_SPEED_Z` прошла 15/300 … 250/5000 без потери шага и перекоса, поэтому
+  Z поднят вдвое выше потолка инструмента — до 60/1500 (две серии с Δ = 0). Каталожные
   1.2021 A на Z-драйверах M5P дают `otpw` на `stepper_z` и `uv_cp=1` на
   `stepper_z1` (в логах до деплоя таких событий не было), поэтому Z работает
   на 0.6 A, X/Y — на 1.1879 A.
   **EN:** The voron-t profile (Trident 150, Manta M5P on an STM32G0 at
   64 MHz, 0.9 deg X/Y motors with 32 mm pulleys) now runs **32 microsteps**
-  and a **0.6 A** Z current, and `[printer]` is raised to **1175/13300** for
-  X/Y and **35/800** for Z (`printers/voron-t/machine-extras.cfg`). The fleet
+  and a **0.6 A** Z current, and `[printer]` is raised to **1300/14800** for
+  X/Y and **60/1500** for Z (`printers/voron-t/machine-extras.cfg`). The fleet
   defaults do not apply on this board: 64 microsteps is 800 steps/mm and
   `Z_TILT_ADJUST` at 600 mm/s (480 kHz per motor) shuts the MCU down with
   `Rescheduled timer in the past`; 32 microsteps is 400 steps/mm and 240 kHz,
@@ -276,7 +276,7 @@ Every entry is provided in Russian and English.
   1172/13281, 1319/14941 and 1355/15356; 1392/15771 and 1465/16601 shut the
   MCU down on the step rate (557–586 kHz per motor). The `TEST_SPEED_Z`
   ladder passed 15/300 … 250/5000 with no lost step and no skew, so Z is
-  limited by the tool policy (40/915), not by the hardware. The catalogue
+  raised to twice the tool ceiling, 60/1500 (two series with Δ = 0). The catalogue
   1.2021 A on the M5P Z drivers produces `otpw` on `stepper_z` and `uv_cp=1`
   on `stepper_z1` (no such events before the deploy), so Z runs at 0.6 A and
   X/Y at 1.1879 A.

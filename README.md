@@ -842,12 +842,14 @@ python3 scripts/tmc_calc.py --update-module \
   показывает именно потерянные шаги. Прошли с Δ = 0: 750/8500, 938/10625,
   1172/13281, 1319/14941 и **1355/15356**; провалились 1392/15771 и
   1465/16601 (MCU shutdown по частоте шагов: 557 и 586 кГц на мотор,
-  788 и 829 кГц по диагонали). С запасом 15 % от 1355/15356 применено
-  **1175/13300**. Z-лестница (`TEST_SPEED_Z`, ход 20 мм, три винта
-  сравниваются отдельно) прошла 15/300 … 40/915 и дальше до **250/5000**
-  без потери шага и без перекоса: механика Z далеко за пределами печатных
-  скоростей, поэтому применено **35/800** — 15 % ниже потолка инструмента
-  (40/915), который ограничен политикой, а не железом. Z-драйверы M5P не
+  788 и 829 кГц по диагонали). Применено **1300/14800**: это ~4 % ниже
+  максимальной пройденной клетки (1355/15356) и ~7 % ниже первой провальной
+  (1392/15771); повторные серии на 1300/14800 дали Δ = 0. Z-лестница
+  (`TEST_SPEED_Z`, ход 20 мм, три винта сравниваются отдельно) прошла
+  15/300 … 40/915 и дальше до **250/5000** без потери шага и без перекоса:
+  механика Z далеко за пределами печатных скоростей, поэтому применено
+  **60/1500** — вдвое выше потолка инструмента (40/915), клетка перепроверена
+  двумя сериями с Δ = 0. Z-драйверы M5P не
   держат каталожные 1.2021 A: при деплое номинала появились `otpw` на
   `stepper_z` и дважды `uv_cp=1` на `stepper_z1` (в логах 21–28.11 таких
   событий нет), поэтому Z работает на 0.6 A (SpreadCycle сохраняется), а
@@ -2212,12 +2214,13 @@ Script rules:
   counter delta then shows only lost steps. Δ = 0 for 750/8500, 938/10625,
   1172/13281, 1319/14941 and **1355/15356**; 1392/15771 and 1465/16601 fail
   (MCU shutdown on the step rate: 557 and 586 kHz per motor, 788 and 829 kHz
-  diagonally). With the 15 % margin over 1355/15356 the profile is set to
-  **1175/13300**. The Z ladder (`TEST_SPEED_Z`, 20 mm travel, all three
-  screws compared separately) passed 15/300 … 40/915 and then up to
-  **250/5000** with no lost step and no skew: the Z mechanics are far beyond
-  print speeds, so **35/800** is applied — 15 % below the tool ceiling
-  (40/915), which is a policy limit rather than a hardware one. The M5P Z
+  diagonally). The profile is set to **1300/14800**: about 4 % below the
+  highest passing cell (1355/15356) and 7 % below the first failing one
+  (1392/15771); repeat series at 1300/14800 gave Δ = 0. The Z ladder
+  (`TEST_SPEED_Z`, 20 mm travel, all three screws compared separately) passed
+  15/300 … 40/915 and then up to **250/5000** with no lost step and no skew:
+  the Z mechanics are far beyond print speeds, so **60/1500** is applied —
+  twice the tool ceiling (40/915), re-checked in two series with Δ = 0. The M5P Z
   drivers do not take the catalogue 1.2021 A: deploying the rating produced
   `otpw` on `stepper_z` and `uv_cp=1` on `stepper_z1` twice (no such events
   in the 21.–28.11 logs), so Z runs at 0.6 A (SpreadCycle is kept) while X/Y
