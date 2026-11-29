@@ -249,8 +249,10 @@ Every entry is provided in Russian and English.
 
 - **RU:** Профиль voron-t (Trident 150, Manta M5P на STM32G0 64 МГц,
   X/Y-моторы 0.9° со шкивами 32 мм) переведён на **32 микрошага** и Z-ток
-  **0.6 A**, а `[printer]` поднят до **1300/14800** для X/Y и **60/1500** для
-  Z (`printers/voron-t/machine-extras.cfg`). Флотские дефолты на этой плате
+  **0.6 A**, а `[printer]` поднят до **1175/13300** для X/Y (спокойный
+  вариант: 15 % ниже максимальной пройденной клетки 1355/15356; порог машины —
+  1370/15520 проходит, 1382/15670 роняет MCU) и **60/1500** для Z
+  (`printers/voron-t/machine-extras.cfg`). Флотские дефолты на этой плате
   неприменимы: 64 микрошага — это 800 шагов/мм, и `Z_TILT_ADJUST` на
   600 мм/с (480 кГц на мотор) роняет MCU с `Rescheduled timer in the past`;
   при 32 микрошагах это 400 шагов/мм и 240 кГц, что всё ещё мельче стенда
@@ -265,8 +267,10 @@ Every entry is provided in Russian and English.
   на 0.6 A, X/Y — на 1.1879 A.
   **EN:** The voron-t profile (Trident 150, Manta M5P on an STM32G0 at
   64 MHz, 0.9 deg X/Y motors with 32 mm pulleys) now runs **32 microsteps**
-  and a **0.6 A** Z current, and `[printer]` is raised to **1300/14800** for
-  X/Y and **60/1500** for Z (`printers/voron-t/machine-extras.cfg`). The fleet
+  and a **0.6 A** Z current, and `[printer]` is raised to **1175/13300** for
+  X/Y (the calm value: 15 % below the highest passing cell 1355/15356; the
+  machine ceiling is 1370/15520 passing and 1382/15670 shutting the MCU down)
+  and **60/1500** for Z (`printers/voron-t/machine-extras.cfg`). The fleet
   defaults do not apply on this board: 64 microsteps is 800 steps/mm and
   `Z_TILT_ADJUST` at 600 mm/s (480 kHz per motor) shuts the MCU down with
   `Rescheduled timer in the past`; 32 microsteps is 400 steps/mm and 240 kHz,
