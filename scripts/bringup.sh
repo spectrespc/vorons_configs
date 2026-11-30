@@ -858,6 +858,18 @@ zcal_measure_plateau() {
     tmax="$("$PYTHON_BIN" -c 'import sys; print(max(float(sys.argv[1]), float(sys.argv[2])))' "$t" "$tmax")"
     sleep 10
   done
+  # With the fan on the coil saturates ~10 C below its printing temperature,
+  # and this machine never turns the exhaust fan on for a print (only
+  # CANCEL_PRINT touches it).  Measure the real maximum at the sample height
+  # with the fan off, otherwise TARGET is capped by the fan and the curve has
+  # to be extrapolated exactly where it is used.
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
+  api --timeout 120 gcode "G1 Z5 F600" >/dev/null
+  for i in $(seq 1 60); do
+    t="$(api query "$ZCAL_TEMP_SECTION" | jget "$ZCAL_TEMP_SECTION.temperature")"
+    tmax="$("$PYTHON_BIN" -c 'import sys; print(max(float(sys.argv[1]), float(sys.argv[2])))' "$t" "$tmax")"
+    sleep 10
+  done
   ZCAL_PLATEAU="$tmax"
   zcal_note "plateau=$tmax"
 }
@@ -877,6 +889,7 @@ zcal_eddy_drift() {
   # Klipper needs at least three samples.  The probe follows the bed with a
   # long time constant, so the cool-down budget is 40 minutes.
   api --timeout 15 gcode "M104 S0" >/dev/null
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=1.0" >/dev/null
   api --timeout 15 gcode "M140 S${ZCAL_COOL_BED:-60}" >/dev/null
   deadline=$((SECONDS + 2400))
   while (( SECONDS < deadline )); do
@@ -895,6 +908,9 @@ zcal_eddy_drift() {
 gap = float(sys.argv[1])
 print(3 if gap >= 10.5 else 2 if gap >= 6.5 else 1)' "$gap")"
   zcal_note "drift_target=$target start_temp=$current gap=$gap step=$step"
+  # The samples run with the fan off so the coil climbs into its printing
+  # range; the fan was only used to pull the bed down quickly.
+  api --timeout 15 gcode "SET_FAN_SPEED FAN=exhaust_fan SPEED=0" >/dev/null
   "$PYTHON_BIN" -c 'import sys; sys.exit(0 if float(sys.argv[2]) - float(sys.argv[1]) >= 2.5 * float(sys.argv[3]) else 1)' \
     "$current" "$target" "$step" \
     || die "датчик не остыл: TARGET=$target, текущий $current, шаг $step — меньше 3 проб; нужно охладить сильнее"
@@ -902,8 +918,23 @@ print(3 if gap >= 10.5 else 2 if gap >= 6.5 else 1)' "$gap")"
   zcal_anchor_until_done 7200
   zcal_harvest "$ZCAL_TEMP_SECTION" drift_calibration,drift_calibration_min_temp \
     "$TMP_DIR/drift.json"
+  # Klipper corrects freq(T) to freq(calibration_temp), but the coil cannot
+  # start at calibration_temp (the hotend keeps it ~40 C warm), so the
+  # quadratic extrapolated down to the cold table misses it: measured 1.14 mm
+  # of reading error at 75 C.  Refit with the table as an exact anchor and use
+  # that only when it passes the monotonicity check.
+  local drift_json="$TMP_DIR/drift.json"
+  if thermal drift-anchor --config "$PROFILE_DIR/local/eddy.cfg" \
+      --log "$DEST/../logs/klippy.log" --section "$ZCAL_TEMP_SECTION" \
+      --window "${ZCAL_DRIFT_WINDOW:-12}" --max-temp 80 \
+      --out "$TMP_DIR/drift-anchor.json" >> "$ZCAL_REPORT" 2>&1; then
+    drift_json="$TMP_DIR/drift-anchor.json"
+    zcal_note "drift_anchor=ok"
+  else
+    warn "drift-anchor не прошёл проверку: остаётся фит Klipper (возможна ошибка на верхнем краю)"
+  fi
   thermal patch --file "$PROFILE_DIR/local/eddy.cfg" --section "$ZCAL_TEMP_SECTION" \
-    --from-json "$TMP_DIR/drift.json" \
+    --from-json "$drift_json" \
     --comment "# captured {date} by bringup.sh z-cal: TEMPERATURE_PROBE_CALIBRATE, bed ${ZCAL_BED} C, target ${target} C, step ${step} C, start ${current} C, fan on" \
     | sed -n 's/^changed=/  changed=/p'
   zcal_clear_autosave "$ZCAL_TEMP_SECTION" drift_calibration drift_calibration_min_temp
