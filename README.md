@@ -846,10 +846,10 @@ python3 scripts/tmc_calc.py --update-module \
   проходит, 1382/15670 роняет MCU. Применён спокойный вариант **1175/13300**
   — 15 % ниже максимальной пройденной клетки (1355/15356). Z-лестница
   (`TEST_SPEED_Z`, ход 20 мм, три винта сравниваются отдельно) прошла
-  15/300 … 40/915 и дальше до **250/5000** без потери шага и без перекоса:
-  механика Z далеко за пределами печатных скоростей, поэтому применено
-  **60/1500** — вдвое выше потолка инструмента (40/915), клетка перепроверена
-  двумя сериями с Δ = 0. Z-драйверы M5P не
+  без потери шага и без перекоса до **315/9900**, первая провальная клетка —
+  330/10900 (MCU shutdown: три винта × 252 кГц ≈ 756 кГц); механического
+  предела у Z не найдено. Применено **267/8400** — 15 % ниже порога,
+  подтверждено двумя сериями с Δ = 0. Z-драйверы M5P не
   держат каталожные 1.2021 A: при деплое номинала появились `otpw` на
   `stepper_z` и дважды `uv_cp=1` на `stepper_z1` (в логах 21–28.11 таких
   событий нет), поэтому Z работает на 0.6 A (SpreadCycle сохраняется), а
@@ -2223,9 +2223,10 @@ Script rules:
   and 1382/15670 shuts the MCU down. The calm profile value is **1175/13300**,
   15 % below the highest passing cell (1355/15356). The Z ladder
   (`TEST_SPEED_Z`, 20 mm travel, all three screws compared separately) passed
-  15/300 … 40/915 and then up to **250/5000** with no lost step and no skew:
-  the Z mechanics are far beyond print speeds, so **60/1500** is applied —
-  twice the tool ceiling (40/915), re-checked in two series with Δ = 0. The M5P Z
+  with no lost step and no skew up to **315/9900**; the first failing cell is
+  330/10900 (MCU shutdown: three screws × 252 kHz ≈ 756 kHz), and no
+  mechanical Z limit was found. **267/8400** is applied — 15 % below the
+  ceiling, confirmed in two series with Δ = 0. The M5P Z
   drivers do not take the catalogue 1.2021 A: deploying the rating produced
   `otpw` on `stepper_z` and `uv_cp=1` on `stepper_z1` twice (no such events
   in the 21.–28.11 logs), so Z runs at 0.6 A (SpreadCycle is kept) while X/Y
