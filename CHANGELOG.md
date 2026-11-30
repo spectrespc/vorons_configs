@@ -247,6 +247,51 @@ Every entry is provided in Russian and English.
 
 ### Changed / Изменено
 
+- **RU:** Дрейф eddy на v24-350 переснят в рабочем диапазоне: `extruder_heating_z`
+  снижен с 50 до 10 (в файле `printers/v24-350/local/eddy.cfg`), плато и
+  калибровка теперь идут с выключенным вытяжным вентилятором — на этой машине
+  он не включается при печати (его трогает только `CANCEL_PRINT`), а с ним
+  катушка насыщается на ~10 °C ниже печатной. Кривая покрывает 69–79 °C вместо
+  прежних 53–64 °C. Новый `bringup_thermal.py drift-anchor` привязывает
+  квадратики каждого из 9 уровней ровно к холодной таблице eddy в
+  `calibration_temp` (30.446886): без привязки фит по горячему участку
+  экстраполируется вниз к калибровочной температуре и промахивается на
+  1.14 мм, с привязкой — остаётся 0.0137 мм на 75.4 °C (повторяемость
+  0.0016 мм). Этап `z-cal` использует привязанный фит, если тот проходит
+  проверку монотонности Klipper.
+  **EN:** The v24-350 eddy drift was re-measured over the real operating range:
+  `extruder_heating_z` drops from 50 to 10 (in
+  `printers/v24-350/local/eddy.cfg`), and both the plateau and the calibration
+  now run with the exhaust fan off — this machine never turns that fan on for a
+  print (only `CANCEL_PRINT` touches it), and with it the coil saturates ~10 °C
+  below its printing temperature.  The curve covers 69–79 °C instead of the old
+  53–64 °C.  The new `bringup_thermal.py drift-anchor` pins each of the nine
+  height polynomials exactly to the cold eddy table at `calibration_temp`
+  (30.446886): a hot-band-only fit extrapolates down to the calibration
+  temperature and misses it by 1.14 mm, while the anchored fit leaves 0.0137 mm
+  at 75.4 °C with 0.0016 mm repeatability.  The `z-cal` stage uses the anchored
+  fit when it passes Klipper's monotonicity check.
+
+- **RU:** Портал `[z_thermal_adjust]` на v24-350 измерен ещё раз, но
+  `temp_coeff` оставлен **0**. Доступный размах рамы — 31.8–42.5 °C (11 °C):
+  катушка входит в свой калиброванный диапазон 69–79 °C только после того, как
+  рама прогрелась до ~32 °C, а асимптота рамы при столе 125 °C — ~42.5 °C.
+  Одиннадцать пар (`PROBE`, температура рамы) дают slope −0.018 мм/°C
+  (r² 0.989, rms 0.0065 мм, последние четыре точки с неподвижной катушкой —
+  −0.011 мм/°C), но это в шесть раз больше предохранительной границы
+  0.0002–0.003 мм/°C из плана и коррелирует с прогревом катушки (разброс
+  9.2 °C), поэтому коэффициент не записан. Цифры и условие для записи — в
+  блоке Live status `printers/v24-350/local/thermal.cfg`.
+  **EN:** The v24-350 `[z_thermal_adjust]` portal was measured again, and
+  `temp_coeff` is left at **0**.  The available frame span is 31.8–42.5 °C
+  (11 °C): the coil only enters its calibrated 69–79 °C band after the frame
+  has warmed to ~32 °C, while the frame asymptote with a 125 °C bed is
+  ~42.5 °C.  Eleven (`PROBE`, frame temperature) pairs give a slope of
+  −0.018 mm/°C (r² 0.989, rms 0.0065 mm; the last four points with the coil
+  flat give −0.011 mm/°C), which is six times the 0.0002–0.003 mm/°C sanity
+  bound from the plan and correlates with the coil warming (spread 9.2 °C),
+  so no coefficient is written.  The numbers and the condition for writing one
+  live in the Live status block of `printers/v24-350/local/thermal.cfg`.
 - **RU:** Профиль voron-t (Trident 150, Manta M5P на STM32G0 64 МГц,
   X/Y-моторы 0.9° со шкивами 32 мм) переведён на **32 микрошага** и Z-ток
   **0.6 A**, а `[printer]` поднят до **1175/13300** для X/Y (спокойный
