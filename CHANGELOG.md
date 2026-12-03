@@ -12,6 +12,30 @@ Every entry is provided in Russian and English.
 
 ### Added / Добавлено
 
+- **RU:** `SURFACE_Z` (`std.macros/homing.cfg`) — абсолютное смещение первого
+  слоя под поверхность/материал (голый PEI, плёнка, покрытие): сбрасывает
+  gcode-offset в 0 и выставляет заданное значение, поэтому повторные вызовы не
+  суммируются (у `SET_GCODE_OFFSET Z_ADJUST` смещение накопительное), `MOVE=1`
+  не используется — отрицательное смещение при Z=0 больше не вдавливает сопло в
+  стол. Guard `_QGL_FINE`/`_MESH_FINE` теперь печатает активный gcode-offset и
+  прямо говорит, что он двигает только пользовательскую систему координат:
+  показание `PROBE` и guard остаются машинными (`Z_ADJUST=-0.4` проверено на
+  v24-350 — показание не меняется), поэтому выход за ±0.5 мм — это машинный
+  ноль, а не смещение поверхности. В сообщении guard'а полный цикл нуля для
+  eddy-машин начинается с `bringup.sh --only z-cal`, и отдельно сказано не
+  запекать смещение поверхности в пробу через `Z_OFFSET_APPLY_PROBE`.
+  **EN:** `SURFACE_Z` (`std.macros/homing.cfg`) is an absolute first-layer
+  offset for a surface/material (bare PEI, film, coated plate): it resets the
+  gcode offset to 0 and then applies the requested value, so repeated calls do
+  not accumulate (`SET_GCODE_OFFSET Z_ADJUST` is relative), and it never passes
+  `MOVE=1`, so a negative offset at Z=0 can no longer press the nozzle into the
+  bed.  The `_QGL_FINE`/`_MESH_FINE` guard now prints the active gcode offset
+  and states that it moves the user frame only: the `PROBE` reading and the
+  guard stay in machine coordinates (`Z_ADJUST=-0.4` verified on v24-350 — the
+  reading does not change), so exceeding ±0.5 mm is a machine zero problem, not
+  a surface offset.  The guard's full zero cycle for eddy machines now starts
+  with `bringup.sh --only z-cal` and explicitly warns not to bake a surface
+  offset into the probe through `Z_OFFSET_APPLY_PROBE`.
 - **RU:** Этап `z-cal` в `scripts/bringup.sh` и ядро
   `scripts/lib/bringup_thermal.py`: холодный Z0 после QGL, таблица eddy на
   холодном столе, компенсация дрейфа eddy при рабочем столе 125 °C и

@@ -439,6 +439,20 @@ Klipper считает экстраполяцию по `bed_x/bed_y`, то ес�
 должна дать ≈ 0 (± 0.02 мм); расхождение означает, что одна из калибровок
 неверна.
 
+**Смещение под поверхность и материал.** `SET_GCODE_OFFSET` двигает только
+пользовательскую систему координат: `probe.last_probe_position`, guard в
+`_QGL_FINE` и карта стола остаются в машинных координатах, поэтому смещением
+нельзя «исправить» кривой ноль и оно никогда не сдвигает guard QGL (проверено
+на v24-350: `Z_ADJUST=-0.4` не меняет показание `PROBE`). Для реальной разницы
+между голым PEI, плёнкой PEI и покрытием есть `SURFACE_Z`:
+`SURFACE_Z OFFSET=-0.05` опускает сопло на 0.05 мм к столу (положительное
+значение поднимает), значение абсолютное — повторный вызов заменяет прежнее, а
+не суммируется, и `MOVE=1` не используется, чтобы отрицательное смещение при
+Z=0 не вдавило сопло в стол. `SURFACE_Z` без параметров печатает текущее
+смещение. Если guard QGL сообщает поверхность за пределами ±0.5 мм, это
+машинный ноль: используйте `bringup.sh --only z-cal` (или полный цикл выше), но
+не записывайте смещение поверхности в пробу через `Z_OFFSET_APPLY_PROBE`.
+
 В коммитнутом профиле `v24-350` гибрид уже включён (`features=...,eddy_f`,
 override — в его `machine-extras.cfg`), а `position_endstop` в его
 `printer.cfg` — дефолт `-0.520` до калибровки на стенде. Требования те же,
@@ -1807,6 +1821,20 @@ gcode offset `Z_OFFSET_APPLY_PROBE` answers `Nothing to do: Z Offset is 0`.
 Consistency check of the two Z=0 references: after `G28 Z` the `PROBE` command
 at the bed centre must read about 0 (+/- 0.02 mm); a difference means one of
 the calibrations is wrong.
+
+**Surface and material offset.** `SET_GCODE_OFFSET` moves the user coordinate
+frame only: `probe.last_probe_position`, the `_QGL_FINE` guard and the bed mesh
+stay in machine coordinates, so an offset can never fix a wrong zero and never
+moves the QGL guard (verified on v24-350: `Z_ADJUST=-0.4` leaves the `PROBE`
+reading unchanged).  For the real difference between bare PEI, a PEI film and a
+coated plate there is `SURFACE_Z`: `SURFACE_Z OFFSET=-0.05` lowers the nozzle
+0.05 mm towards the bed (a positive value raises it), the value is absolute — a
+second call replaces the previous one instead of adding to it — and `MOVE=1` is
+never used, so a negative offset at Z=0 cannot press the nozzle into the bed.
+`SURFACE_Z` without parameters prints the current offset.  If the QGL guard
+reports a surface outside ±0.5 mm, that is the machine zero: use
+`bringup.sh --only z-cal` (or the full cycle above), but never bake a surface
+offset into the probe through `Z_OFFSET_APPLY_PROBE`.
 
 The committed `v24-350` profile already enables the hybrid
 (`features=...,eddy_f`, the override lives in its `machine-extras.cfg`); until
