@@ -674,7 +674,7 @@ Klipper и настройка CAN-хоста»).
 | `scripts/tmc_tune.py --profile printers/<id> --run` | подбор `max_velocity`/`max_accel` через `TEST_SPEED`; `--z-test` — подбор `max_z_velocity`/`max_z_accel` через `TEST_SPEED_Z`: `--dry-plan`, `--apply`, `--heat`, `--z-offline-result`, `--selftest` |
 | `scripts/bringup.sh -p <профиль>` | первичная настройка: `deploy → tmc → motion → z-motion → pid-e → pid-b → z-cal → done`, resume через `--from`, проверка плана `--dry-run` |
 | `scripts/lib/bringup_api.py` | клиент Moonraker (stdlib): `info`, `status`, `query`, `gcode`, `store`, `restart`, `wait-ready`, `wait-marker`, `verify-hold` |
-| `scripts/lib/bringup_thermal.py` | ядро `z-cal`: `anchor-step` (`TESTZ`+`ACCEPT`), `harvest` из `save_config_pending_items`, идемпотентный `patch` cfg, `autosave-clear`, фит `coeff`, `drift-anchor` (пересчёт дрейфа с привязкой к холодной таблице), офлайн-`selftest` |
+| `scripts/lib/bringup_thermal.py` | ядро `z-cal`: `anchor-step` (`TESTZ`+`ACCEPT`), `harvest` из `save_config_pending_items`, идемпотентный `patch` cfg, `autosave-clear`, фит `coeff`, офлайн-`selftest` |
 
 ### Расчёт TMC: `docs/tmc/` и `scripts/tmc_calc.py`
 
@@ -979,7 +979,7 @@ cd ~/vorons_configs
 | шлюз | 3 × (`G28` + `PROBE`); разброс > 0.05 мм прерывает прогон | отчёт `~/printer_data/.bringup/<id>.z-cal.log` |
 | холодный Z0 | `G28` → `G28 Z` → `PROBE`; `position_endstop -= r0` до `|r0| ≤ 0.05` мм (≤ 3 итерации), затем `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE` (fine pass QGL требует датум в ±0.5) | `printers/<id>/printer.cfg` (managed-head) |
 | таблица eddy | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; якорь 0.01 мм от датума, шум < 0.003 мм, вехи до z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
-| дрейф eddy | стол 125 °C, хотэнд 240 °C, `extruder_heating_z` из `local/eddy.cfg` (v24-350: 10); плато 10 мин с fan on (портал холодный), затем 10 мин с fan off на Z=5 — только так катушка доходит до печатных 74–79 °C; охлаждение обоих нагревателей с fan on, затем `TEMPERATURE_PROBE_CALIBRATE TARGET=min(T_max-3, 78) STEP=3/2/1` с fan off; якорь 0.01 мм на каждом шаге, фит пересчитывается `drift-anchor` с привязкой к холодной таблице | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
+| дрейф eddy | стол 125 °C, хотэнд 240 °C, `extruder_heating_z` из `local/eddy.cfg` (v24-350: 10); плато 10 мин с fan on (портал холодный), затем 10 мин с fan off на Z=5 — только так катушка доходит до печатных 74–79 °C; затем **стол и катушка остывают до `ZCAL_COLD` (33 °C)**, и `TEMPERATURE_PROBE_CALIBRATE TARGET=min(T_max-3, 78) STEP=3` снимает непрерывную серию, пока катушка идёт за столом 33→125→78 °C; якорь 0.01 мм на каждом шаге, фит Klipper без привязок | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
 | портал | fan on до плато датчика eddy (иначе нескомпенсированный дрейф забивает сигнал), затем fan off и ожидание стабилизации; 12 проб (`PROBE`, `z_thermal_adjust.temperature`, температура датчика) с шагом 1.5 °C; гейты n ≥ 8, размах ≥ 15 °C, r² ≥ 0.9, `|temp_coeff|` в 0.0002–0.003 мм/°C, разброс датчика ≤ 2 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` (при провале гейта остаётся 0) |
 
 Проверки после записи: `compensation_enabled=1`, горячий `PROBE` в ±0.15 мм,
@@ -2054,7 +2054,7 @@ first calibration, check the CAN host: `ip -details link show can0` must report
 | `scripts/tmc_calc.py --driver tmc2209\|tmc5160 ...` | TMC settings from a motor datasheet: `--write`, `--update-module`, `--wire-profile`, `--json`, `--selftest` |
 | `scripts/tmc_tune.py --profile printers/<id> --run` | finds `max_velocity`/`max_accel` with `TEST_SPEED`; `--z-test` finds `max_z_velocity`/`max_z_accel` with `TEST_SPEED_Z`: `--dry-plan`, `--apply`, `--heat`, `--z-offline-result`, `--selftest` |
 | `scripts/bringup.sh -p <profile>` | first-run setup: `deploy → tmc → motion → z-motion → pid-e → pid-b → z-cal → done`, resume with `--from`, plan with `--dry-run` |
-| `scripts/lib/bringup_thermal.py` | `z-cal` core: `anchor-step` (`TESTZ`+`ACCEPT`), `harvest` from `save_config_pending_items`, idempotent cfg `patch`, `autosave-clear`, `coeff` fit, `drift-anchor` (refit pinned to the cold table), offline `selftest` |
+| `scripts/lib/bringup_thermal.py` | `z-cal` core: `anchor-step` (`TESTZ`+`ACCEPT`), `harvest` from `save_config_pending_items`, idempotent cfg `patch`, `autosave-clear`, `coeff` fit, offline `selftest` |
 | `scripts/lib/bringup_api.py` | stdlib Moonraker client: `info`, `status`, `query`, `gcode`, `store`, `restart`, `wait-ready`, `wait-marker`, `verify-hold` |
 
 ### TMC settings: `docs/tmc/` and `scripts/tmc_calc.py`
@@ -2369,7 +2369,7 @@ cd ~/vorons_configs
 | gate | 3 × (`G28` + `PROBE`); a spread above 0.05 mm aborts | report `~/printer_data/.bringup/<id>.z-cal.log` |
 | cold Z0 | `G28` → `G28 Z` → `PROBE`; `position_endstop -= r0` until `|r0| ≤ 0.05` mm (≤ 3 iterations), then `QUAD_GANTRY_LEVEL` → `G28 Z` → `PROBE` (QGL's fine pass needs a datum within ±0.5) | `printers/<id>/printer.cfg` (managed head) |
 | eddy table | `PROBE_EDDY_CURRENT_CALIBRATE CHIP=fly_eddy_probe MANUAL_METHOD=manual`; 0.01 mm anchor from the datum, noise < 0.003 mm, milestones up to z ≥ 3.0 | `local/eddy.cfg`: `calibrate`, `calibration_temp` |
-| eddy drift | bed 125 °C, hotend 240 °C, `extruder_heating_z` from `local/eddy.cfg` (v24-350: 10); 10 min plateau with the fan on (gantry stays cold), then 10 min with the fan off at Z=5 — the only way the coil reaches its 74–79 °C printing temperature; both heaters are cooled with the fan on, then `TEMPERATURE_PROBE_CALIBRATE TARGET=min(T_max-3, 78) STEP=3/2/1` runs with the fan off; 0.01 mm anchor at every step, and `drift-anchor` refits the curve pinned to the cold table | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
+| eddy drift | bed 125 °C, hotend 240 °C, `extruder_heating_z` from `local/eddy.cfg` (v24-350: 10); 10 min plateau with the fan on (gantry stays cold), then 10 min with the fan off at Z=5 — the only way the coil reaches its 74–79 °C printing temperature; then **the bed and the coil cool down to `ZCAL_COLD` (33 °C)** and `TEMPERATURE_PROBE_CALIBRATE TARGET=min(T_max-3, 78) STEP=3` records one continuous series while the coil follows the bed from 33 to 125 and up to 78 °C; 0.01 mm anchor at every step, Klipper's own fit, no anchoring | `local/eddy.cfg`: `drift_calibration`, `drift_calibration_min_temp` |
 | portal | fan on until the eddy coil plateaus (otherwise uncompensated drift swamps the signal), then fan off and wait for stability; 12 samples (`PROBE`, `z_thermal_adjust.temperature`, coil temperature) every 1.5 °C; gates n ≥ 8, span ≥ 15 °C, r² ≥ 0.9, `|temp_coeff|` within 0.0002–0.003 mm/°C, coil spread ≤ 2 °C | `local/thermal.cfg`: `temp_coeff = -slope`, `max_z_adjustment: 1.5`, `z_adjust_off_above: 40` (stays 0 when a gate fails) |
 
 Post-write checks: `compensation_enabled=1`, hot `PROBE` within ±0.15 mm, and a

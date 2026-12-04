@@ -271,31 +271,35 @@ Every entry is provided in Russian and English.
 
 ### Changed / Изменено
 
-- **RU:** Дрейф eddy на v24-350 переснят в рабочем диапазоне: `extruder_heating_z`
-  снижен с 50 до 10 (в файле `printers/v24-350/local/eddy.cfg`), плато и
-  калибровка теперь идут с выключенным вытяжным вентилятором — на этой машине
-  он не включается при печати (его трогает только `CANCEL_PRINT`), а с ним
-  катушка насыщается на ~10 °C ниже печатной. Кривая покрывает 69–79 °C вместо
-  прежних 53–64 °C. Новый `bringup_thermal.py drift-anchor` привязывает
-  квадратики каждого из 9 уровней ровно к холодной таблице eddy в
-  `calibration_temp` (30.446886): без привязки фит по горячему участку
-  экстраполируется вниз к калибровочной температуре и промахивается на
-  1.14 мм, с привязкой — остаётся 0.0137 мм на 75.4 °C (повторяемость
-  0.0016 мм). Этап `z-cal` использует привязанный фит, если тот проходит
-  проверку монотонности Klipper.
-  **EN:** The v24-350 eddy drift was re-measured over the real operating range:
-  `extruder_heating_z` drops from 50 to 10 (in
-  `printers/v24-350/local/eddy.cfg`), and both the plateau and the calibration
-  now run with the exhaust fan off — this machine never turns that fan on for a
-  print (only `CANCEL_PRINT` touches it), and with it the coil saturates ~10 °C
-  below its printing temperature.  The curve covers 69–79 °C instead of the old
-  53–64 °C.  The new `bringup_thermal.py drift-anchor` pins each of the nine
-  height polynomials exactly to the cold eddy table at `calibration_temp`
-  (30.446886): a hot-band-only fit extrapolates down to the calibration
-  temperature and misses it by 1.14 mm, while the anchored fit leaves 0.0137 mm
-  at 75.4 °C with 0.0016 mm repeatability.  The `z-cal` stage uses the anchored
-  fit when it passes Klipper's monotonicity check.
-
+- **RU:** Дрейф eddy на v24-350 переснят **нативной непрерывной серией**:
+  `extruder_heating_z` снижен с 50 до 10, плато и калибровка идут с выключенным
+  вытяжным вентилятором (на этой машине он не включается при печати), стол и
+  катушка остывают до 33 °C, затем `TEMPERATURE_PROBE_CALIBRATE TARGET=78
+  STEP=3` снимает 11 проб, пока катушка идёт за столом 33→125→78 °C. Это
+  принципиально: частота eddy зависит и от температуры **стола**, поэтому
+  серия только по полосе 69–79 °C (или та же полоса с фитом, привязанным к
+  холодной таблице) оставляла диапазон 35–60 °C без данных — ровно тот, в
+  котором идёт хоминг при недогретом столе. В поле это давало до 0.85 мм
+  ошибки показания, из-за чего guard `_QGL_FINE` останавливал QGL. Заодно
+  восстановлен машинный ноль: после крупных правок QGL датум ушёл на ~2.4 мм,
+  `position_endstop` пересчитан с -2.6392 на -0.2284 по холодной пробе
+  (-2.4108 мм при 34 °C), проверено: холод -0.024 мм, горячий стол -0.22 мм
+  (остаток — тепловое расширение портала, `temp_coeff` по-прежнему 0).
+  **EN:** The v24-350 eddy drift was re-measured with a **native continuous
+  sweep**: `extruder_heating_z` drops from 50 to 10, the plateau and the
+  calibration run with the exhaust fan off (this machine never turns it on for
+  a print), the bed and the coil cool to 33 °C, then
+  `TEMPERATURE_PROBE_CALIBRATE TARGET=78 STEP=3` records 11 samples while the
+  coil follows the bed from 33 to 125 and up to 78 °C.  This matters: the eddy
+  frequency depends on the **bed** temperature too, so a series over the
+  69-79 °C band only (or the same band with a fit pinned to the cold table)
+  left 35-60 °C - exactly the range in which the machine homes while the bed
+  is still heating - without data.  In the field that read up to 0.85 mm off
+  and made the `_QGL_FINE` guard stop QGL.  The machine zero was also restored:
+  after large QGL corrections the datum had moved ~2.4 mm, and
+  `position_endstop` was recalculated from -2.6392 to -0.2284 from the cold
+  probe (-2.4108 mm at 34 °C); verified cold -0.024 mm and hot bed -0.22 mm
+  (the remainder is the portal's thermal expansion, `temp_coeff` is still 0).
 - **RU:** Портал `[z_thermal_adjust]` на v24-350 измерен ещё раз, но
   `temp_coeff` оставлен **0**. Доступный размах рамы — 31.8–42.5 °C (11 °C):
   катушка входит в свой калиброванный диапазон 69–79 °C только после того, как

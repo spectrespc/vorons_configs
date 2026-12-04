@@ -359,164 +359,6 @@ def fit_linear(samples: list[list[float]]) -> dict:
     }
 
 
-DRIFT_LINE_RE = re.compile(
-    r"Probe Values at Temp ([0-9.]+)C, Z ([0-9.]+)mm: Avg Freq = ([0-9.]+)")
-
-
-def parse_eddy_table(text: str) -> tuple[float, list[tuple[float, float]]]:
-    """``calibration_temp`` and the ``(z, frequency)`` rows of ``calibrate``.
-
-    >>> text = ("[probe_eddy_current p]\\ncalibrate =\\n\\t0.05:100,\\n"
-    ...         "\\t0.09:90,\\ncalibration_temp: 30.5\\n")
-    >>> cal_temp, rows = parse_eddy_table(text)
-    >>> cal_temp, rows
-    (30.5, [(0.05, 100.0), (0.09, 90.0)])
-    """
-    match = re.search(r"^calibrate\s*=\s*\n((?:[ \t]+.*\n)+)", text, re.M)
-    if not match:
-        raise ValueError("no multi-line 'calibrate' table in the config")
-    rows = [(float(z), float(freq))
-            for z, freq in re.findall(r"([0-9.]+):([0-9.]+)", match.group(1))]
-    if len(rows) < 2:
-        raise ValueError("the calibrate table needs at least two rows")
-    temp = re.search(r"^calibration_temp\s*:\s*([0-9.]+)", text, re.M)
-    if not temp:
-        raise ValueError("no calibration_temp in the config")
-    return float(temp.group(1)), sorted(rows)
-
-
-def table_freq(table: list[tuple[float, float]], z: float) -> float:
-    """Frequency of the cold eddy table at ``z`` (linear, ends extrapolated).
-
-    >>> table = [(0.0, 1000.0), (1.0, 900.0), (2.0, 700.0)]
-    >>> table_freq(table, 0.5), table_freq(table, 2.5)
-    (950.0, 600.0)
-    """
-    if z <= table[0][0]:
-        (z0, f0), (z1, f1) = table[0], table[1]
-    elif z >= table[-1][0]:
-        (z0, f0), (z1, f1) = table[-2], table[-1]
-    else:
-        for index in range(len(table) - 1):
-            if table[index][0] <= z <= table[index + 1][0]:
-                (z0, f0), (z1, f1) = table[index], table[index + 1]
-                break
-    return f0 + (f1 - f0) * (z - z0) / (z1 - z0)
-
-
-def parse_drift_log(text: str, after: str = "Start printer at",
-                    all_runs: bool = False
-                    ) -> list[tuple[float, float, float]]:
-    """``(temperature, z, frequency)`` rows of the run with the most samples.
-
-    The log keeps every Klipper start, and a restart after the calibration
-    would otherwise hide the samples behind a later marker.
-
-    >>> log = ("Start printer at x\\nProbe Values at Temp 70.0C, Z 0.5mm: "
-    ...        "Avg Freq = 1000.0\\nStart printer at y\\n"
-    ...        "Probe Values at Temp 71.0C, Z 0.5mm: Avg Freq = 900.0\\n")
-    >>> parse_drift_log(log)
-    [(71.0, 0.5, 900.0)]
-    """
-    if all_runs:
-        return [(float(t), float(z), float(f))
-                for t, z, f in DRIFT_LINE_RE.findall(text)]
-    chunks = text.split(after) if after in text else [text]
-    best: list[tuple[float, float, float]] = []
-    for chunk in chunks:
-        rows = [(float(t), float(z), float(f))
-                for t, z, f in DRIFT_LINE_RE.findall(chunk)]
-        if len(rows) >= len(best) and rows:
-            best = rows
-    return best
-
-
-def fit_drift_anchored(table: list[tuple[float, float]],
-                       samples: list[tuple[float, float, float]],
-                       cal_temp: float) -> list[tuple[float, float, float]]:
-    """Per-height quadratics ``a + b*T + c*T*T`` through the cold anchor.
-
-    Klipper fits a quadratic in the probe temperature per sampled height and
-    then corrects ``freq(T)`` to ``freq(calibration_temp)``.  When the samples
-    start ~40 C above ``calibration_temp`` (the hotend keeps the coil warm) the
-    quadratic extrapolated down to the anchor lands far below the cold eddy
-    table, and the resulting offset is a constant error in every reading
-    (measured: 1.14 mm at 75 C).  Anchoring the fit exactly at
-    ``(cal_temp, table_freq(z))`` removes that offset while keeping the
-    least-squares shape of the measured band.
-
-    >>> table = [(0.5, 1000.0), (1.0, 900.0)]
-    >>> samples = [(60.0, 0.5, 940.0), (70.0, 0.5, 930.0), (80.0, 0.5, 910.0)]
-    >>> polys = fit_drift_anchored(table, samples, 30.0)
-    >>> round(polys[0][0] + polys[0][1] * 30 + polys[0][2] * 900, 6)
-    1000.0
-    """
-    heights = sorted({round(z, 4) for _, z, _ in samples})
-    if not heights:
-        raise ValueError("no drift samples")
-    polynomials = []
-    for height in heights:
-        points = sorted((t, f) for t, z, f in samples if round(z, 4) == height)
-        anchor_z = height
-        y0 = table_freq(table, anchor_z)
-        su2 = suv = sv2 = sudy = svdy = 0.0
-        for t, f in points:
-            u = t - cal_temp
-            v = t * t - cal_temp * cal_temp
-            d = f - y0
-            su2 += u * u
-            suv += u * v
-            sv2 += v * v
-            sudy += u * d
-            svdy += v * d
-        det = su2 * sv2 - suv * suv
-        if abs(det) < 1e-9:
-            raise ValueError("not enough distinct temperatures at z=%.4f" % height)
-        b = (sudy * sv2 - svdy * suv) / det
-        c = (su2 * svdy - suv * sudy) / det
-        a = y0 - b * cal_temp - c * cal_temp * cal_temp
-        polynomials.append((a, b, c))
-    return polynomials
-
-
-def drift_monotonic_errors(polynomials: list[tuple[float, float, float]],
-                           start_temp: float, end_temp: float
-                           ) -> list[str]:
-    """Klipper's check: every height stays strictly below the one beneath it.
-
-    >>> drift_monotonic_errors([(100.0, 0.0, 0.0), (90.0, 0.0, 0.0)], 20, 22)
-    []
-    >>> drift_monotonic_errors([(90.0, 0.0, 0.0), (100.0, 0.0, 0.0)], 20, 21)
-    ['z index 1 >= index 0 at 20 C']
-    """
-    errors = []
-    for temp in range(int(start_temp), int(end_temp) + 1):
-        values = [a + b * temp + c * temp * temp for a, b, c in polynomials]
-        for index in range(1, len(values)):
-            if values[index] >= values[index - 1]:
-                errors.append("z index %d >= index %d at %d C"
-                              % (index, index - 1, temp))
-                return errors
-    return errors
-
-
-def drift_section_values(polynomials: list[tuple[float, float, float]],
-                         min_temp: float) -> dict[str, str]:
-    """Config values for ``patch --from-json`` (Klipper's own text format).
-
-    >>> values = drift_section_values([(1.0, 2.0, 3.0)], 30.0)
-    >>> values["drift_calibration"]
-    '\\n1.000000, 2.000000, 3.000000'
-    >>> values["drift_calibration_min_temp"]
-    '30.000000'
-    """
-    return {
-        "drift_calibration": "\n" + "\n".join(
-            "%f, %f, %f" % poly for poly in polynomials),
-        "drift_calibration_min_temp": "%f" % min_temp,
-    }
-
-
 # --- Moonraker anchor step -------------------------------------------------
 
 
@@ -624,21 +466,6 @@ def build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--dry-run", action="store_true")
 
     coeff = sub.add_parser("coeff", help="линейный фит (T, reading)")
-    anchor = sub.add_parser(
-        "drift-anchor",
-        help="пересчитать drift_calibration с привязкой к холодной таблице")
-    anchor.add_argument("--config", required=True,
-                        help="cfg профиля с calibrate и calibration_temp")
-    anchor.add_argument("--log", required=True, help="klippy.log стенда")
-    anchor.add_argument("--section", required=True,
-                        help="секция temperature_probe")
-    anchor.add_argument("--window", type=float, default=12.0,
-                        help="брать пробы не ниже T_max - WINDOW, °C")
-    anchor.add_argument("--min-temp", type=float,
-                        help="явный нижний порог проб (перекрывает --window)")
-    anchor.add_argument("--max-temp", type=float, default=80.0,
-                        help="верх проверки монотонности, °C")
-    anchor.add_argument("--out", help="JSON для patch --from-json")
     coeff.add_argument("--samples", required=True, help="JSON: [[T, r], ...]")
 
     sub.add_parser("selftest", help="офлайн-проверки")
@@ -723,41 +550,6 @@ def _run_autosave(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_drift_anchor(args: argparse.Namespace) -> int:
-    with open(args.config, "r", encoding="utf-8") as handle:
-        cal_temp, table = parse_eddy_table(handle.read())
-    with open(args.log, "r", encoding="utf-8", errors="replace") as handle:
-        samples = parse_drift_log(handle.read(),
-                                  all_runs=args.min_temp is not None)
-    if not samples:
-        print("ERROR: no 'Probe Values' samples in %s" % args.log,
-              file=sys.stderr)
-        return 1
-    top = max(t for t, _, _ in samples)
-    floor = args.min_temp if args.min_temp is not None else top - args.window
-    kept = [row for row in samples if row[0] >= floor]
-    if len({round(row[0], 2) for row in kept}) < 3:
-        print("ERROR: fewer than three temperatures above %.2f C" % floor,
-              file=sys.stderr)
-        return 1
-    polynomials = fit_drift_anchored(table, kept, cal_temp)
-    errors = drift_monotonic_errors(polynomials, cal_temp, args.max_temp)
-    if errors:
-        print("ERROR: refitted curve is not monotonic: %s" % errors[0],
-              file=sys.stderr)
-        return 1
-    values = drift_section_values(polynomials, cal_temp)
-    payload = {"section": args.section, "values": values}
-    if args.out:
-        write_atomic(args.out, json.dumps(payload, ensure_ascii=False,
-                                          indent=2) + "\n")
-    else:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    print("kept=%d of %d samples, T=%.2f..%.2f, anchor=%.3f"
-          % (len(kept), len(samples), min(t for t, _, _ in kept), top, cal_temp))
-    return 0
-
-
 def _run_coeff(args: argparse.Namespace) -> int:
     payload = _load_json(args.samples)
     if isinstance(payload, dict):
@@ -798,12 +590,6 @@ def main(argv: list[str] | None = None) -> int:
         return _run_autosave(args)
     if args.command == "coeff":
         return _run_coeff(args)
-    if args.command == "drift-anchor":
-        try:
-            return _run_drift_anchor(args)
-        except (OSError, ValueError) as exc:
-            print("ERROR: %s" % exc, file=sys.stderr)
-            return 2
     if args.command == "anchor-step":
         api = Moonraker(args.url, args.timeout)
         try:
@@ -852,16 +638,6 @@ def selftest() -> int:
         {"calibrate": "\n0.05:3,\n0.09:4,"},
         "# captured 2026-11-29 by bringup.sh z-cal",
     )
-    cal_temp, table_rows = parse_eddy_table(text)
-    drift = [(60.0 + 5 * i, 0.05, 900.0 - 3 * i) for i in range(4)]
-    anchored = fit_drift_anchored(table_rows, drift, cal_temp)
-    check("drift-anchor: exact at calibration_temp",
-          all(abs(a + b * cal_temp + c * cal_temp * cal_temp
-                  - table_freq(table_rows, 0.05)) < 1e-6
-              for a, b, c in anchored))
-    check("drift-anchor: monotonic check passes",
-          not drift_monotonic_errors(
-              [(100.0 - i, -0.1, 0.0) for i in range(3)], 20.0, 22.0))
     check("patch: multi-line replaced", changed and "0.05:3" in new)
     check("patch: idempotent", not changed_again and again == new)
     check("patch: other section untouched", "calibration_bed_temp: 100" in new)
