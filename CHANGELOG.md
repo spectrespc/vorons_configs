@@ -271,25 +271,31 @@ Every entry is provided in Russian and English.
 
 ### Changed / Изменено
 
-- **RU:** Датум v24-350 измерен заново «с нуля»: `position_endstop` выставлен в 0,
-  холодный `G28` + `PROBE` в точке хоминга дал +0.267/+0.274/+0.280 мм (стол
-  34 °C, катушка 31 °C), то есть оптический датчик касания в голове срабатывает
-  на 0.27 мм выше стола. Датум записан как **−0.274** (было −0.2284) и
-  проверен: холодный `PROBE` +0.0004/+0.0055 мм. Заодно магическое число
-  `z_offset: -0.400` убрано из общего `std.configs/probe.cfg` (там теперь 0 —
-  чистый старт для новой машины); значение voron-t перенесено в его
-  `machine-extras.cfg`, чтобы первый слой не сдвинулся, а эталонное значение
-  там надо получить `PROBE_CALIBRATE` на самой машине.
-  **EN:** The v24-350 datum was measured from scratch: `position_endstop` was
-  pinned to 0 and a cold `G28` + `PROBE` at the homing point read
-  +0.267/+0.274/+0.280 mm (bed 34 °C, coil 31 °C), i.e. the head's optical
-  nozzle-touch sensor fires 0.27 mm above the bed.  The datum is now
-  **−0.274** (was −0.2284), verified with a cold `PROBE` of
-  +0.0004/+0.0055 mm.  The magic `z_offset: -0.400` also left the shared
-  `std.configs/probe.cfg` (0 is the clean baseline for a new machine); the
-  voron-t value moved into its `machine-extras.cfg` so its first layer does not
-  shift, and the true value there must come from `PROBE_CALIBRATE` on that
-  printer.
+- **RU:** Датум v24-350 зафиксирован по ручной калибровке: `position_endstop`
+  выставлен в 0, оператор провёл `Z_ENDSTOP_CALIBRATE` (касание соплом по
+  бумаге) и получил срабатывание на machine Z 0.625, то есть физический датум
+  **−0.625** — он и записан в `printers/v24-350/printer.cfg` как постоянный.
+  Прежний eddy-эталонный датум был −0.274 (разница 0.35 мм — это ошибка нуля
+  eddy, а не датчика). Важно: таблица eddy и кривая дрейфа в
+  `local/eddy.cfg` снимались под старый датум (и, судя по `PROBE` +1.93 мм,
+  геометрия головы после работ изменилась), поэтому перед печатью их надо
+  переснять — до этого `PROBE`/карта стола смещены и guard `_QGL_FINE`
+  блокирует QGL. Заодно магическое `z_offset: -0.400` убрано из общего
+  `std.configs/probe.cfg` (теперь 0 — чистый старт); значение voron-t
+  перенесено в его `machine-extras.cfg`, чтобы первый слой не сдвинулся.
+  **EN:** The v24-350 datum is fixed from the manual calibration:
+  `position_endstop` was pinned to 0, the operator ran `Z_ENDSTOP_CALIBRATE`
+  (paper under the nozzle) and the trigger came at machine Z 0.625, so the
+  physical datum is **−0.625** and is written to
+  `printers/v24-350/printer.cfg` as a constant.  The previous eddy-referenced
+  datum was −0.274 (the 0.35 mm difference is the eddy's zero error, not the
+  sensor).  Important: the eddy table and the drift curve in `local/eddy.cfg`
+  were captured under the old datum (and `PROBE` reading +1.93 mm shows the
+  head geometry changed during the work), so they must be re-captured before
+  printing; until then `PROBE`/the bed mesh are shifted and the `_QGL_FINE`
+  guard blocks QGL.  The magic `z_offset: -0.400` also left the shared
+  `std.configs/probe.cfg` (now 0, the clean baseline); the voron-t value moved
+  into its `machine-extras.cfg` so its first layer does not shift.
 - **RU:** `PRINT_START` v24-350 переставлен под оптический концевик касания в
   голове: холодный `G28` → `QUAD_GANTRY_LEVEL` → нагрев и выдержка стола →
   **`G28 Z` на горячем столе** → нагрев хотэнда. Сопло при повторном хоминге
