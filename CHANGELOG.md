@@ -271,6 +271,22 @@ Every entry is provided in Russian and English.
 
 ### Changed / Изменено
 
+- **RU:** `PRINT_START` v24-350 переставлен под оптический концевик касания в
+  голове: холодный `G28` → `QUAD_GANTRY_LEVEL` → нагрев и выдержка стола →
+  **`G28 Z` на горячем столе** → нагрев хотэнда. Сопло при повторном хоминге
+  ещё холодное, поэтому `_PROBE_TEMP_GUARD` не тормозит старт. Измерено на
+  стенде: холод −0.02 мм, после хо минга на 125 °C −0.07…−0.27 мм — холодная
+  опора к печатной температуре устаревает, повторный ноль по фактической
+  поверхности это учитывает; остаток (собственный ноль eddy на горячем) пока
+  не скомпенсирован и виден в `PROBE`.
+  **EN:** The v24-350 `PRINT_START` is reordered around the head's optical
+  nozzle-touch endstop: cold `G28` -> `QUAD_GANTRY_LEVEL` -> bed heat and soak
+  -> **`G28 Z` on the hot bed** -> extruder heat.  The nozzle is still cold
+  during the re-home, so `_PROBE_TEMP_GUARD` does not delay the start.
+  Measured on the bench: -0.02 mm cold, -0.07..-0.27 mm after homing at
+  125 °C - a cold reference is stale by the print temperature, and the second
+  zero on the actual surface accounts for that; the residual (the eddy's own
+  hot zero) is not compensated yet and shows up in `PROBE`.
 - **RU:** Дрейф eddy на v24-350 переснят **нативной непрерывной серией**:
   `extruder_heating_z` снижен с 50 до 10, плато и калибровка идут с выключенным
   вытяжным вентилятором (на этой машине он не включается при печати), стол и

@@ -1004,10 +1004,15 @@ TH0 с `temp_coeff: 0`, чтобы модуль был нейтрален на �
 показание доступно как `z_thermal_adjust: temperature`; в `M105` строка `Y`
 поэтому исчезает.
 
-`PRINT_START` профиля v24-350 принимает температуры и греет уже после
-холодного хома и QGL: стартовый скрипт слайсера должен вызывать
-`PRINT_START EXTRUDER=255 BED=100` (без отдельных `M140`/`M104`/`M190`/`M109`
-до макроса), иначе `z_thermal_adjust` возьмёт горячую опору.
+`PRINT_START` профиля v24-350 принимает температуры и сам управляет порядком:
+холодный `G28` → `QUAD_GANTRY_LEVEL` → нагрев и выдержка стола (`M140`/`M190`)
+→ **повторный `G28 Z` на горячем столе** → нагрев хотэнда (`M104`/`M109`).
+Z-концевик — оптический датчик касания соплом в голове (`SENS_2`), поэтому
+холодный `G28 Z` задаёт холодную опору, а к 125 °C стол и рама уходят на
+~0.2 мм; повторный хоминг после выдержки ставит ноль по фактической горячей
+поверхности (сопло при этом ещё холодное, поэтому guard не ждёт остывания).
+Стартовый скрипт слайсера должен вызывать `PRINT_START EXTRUDER=255 BED=100`
+без отдельных `M140`/`M104`/`M190`/`M109` до макроса.
 
 ### Прошивка контроллеров
 
@@ -2395,10 +2400,15 @@ is neutral on every machine; the measured value lives only in
 is available as `z_thermal_adjust: temperature`, and the `Y` entry disappears
 from `M105`.
 
-The v24-350 `PRINT_START` accepts temperatures and heats only after the cold
-home and QGL: the slicer start script must call
-`PRINT_START EXTRUDER=255 BED=100` (no separate `M140`/`M104`/`M190`/`M109`
-before the macro), otherwise `z_thermal_adjust` captures a hot reference.
+The v24-350 `PRINT_START` accepts temperatures and owns the order: cold `G28` →
+`QUAD_GANTRY_LEVEL` → bed heat and soak (`M140`/`M190`) → **second `G28 Z` on
+the hot bed** → extruder heat (`M104`/`M109`).  The Z endstop is the optical
+nozzle-touch sensor in the head (`SENS_2`), so a cold `G28 Z` is a cold
+reference and the bed and gantry move ~0.2 mm by 125 °C; the re-home after the
+soak sets the zero on the actual hot surface (the nozzle is still cold, so the
+probe guard does not wait for it to cool).  The slicer start script must call
+`PRINT_START EXTRUDER=255 BED=100` without separate `M140`/`M104`/`M190`/`M109`
+before the macro.
 
 ### Flashing controllers
 
